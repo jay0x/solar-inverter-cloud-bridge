@@ -17,6 +17,7 @@ Keep the collector ports restricted to your trusted local network.
 ## Features
 
 - Native sensors for solar generation, battery, grid, load and energy, where available.
+- A time-weighted AC input frequency stability sensor for 50 Hz systems.
 - Native controls for supported inverter settings, with independent readback.
 - A bundled **Inverters** panel with live readings, settings, history and diagnostics.
 - Guided connection changes, validated collector server addresses and saved-address restoration.
@@ -26,7 +27,7 @@ Keep the collector ports restricted to your trusted local network.
   manual report sharing, including for already recognized inverters.
 
 Runs inside Home Assistant Core without a separate app, MQTT broker or vendor-cloud
-account. Current source candidate: **1.0.1**, with panel **0.26.0**; the latest published
+account. Current source candidate: **1.0.1**, with panel **0.28.0**; the latest published
 release is **1.0.0**. Included in the default HACS catalog.
 
 ## Inverter models

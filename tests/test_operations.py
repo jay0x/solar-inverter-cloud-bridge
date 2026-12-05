@@ -135,7 +135,10 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a["outcome"], "confirmed")
         self.assertEqual(self.service.settings_registers[self.device_id][601], 2)
         self.assertEqual(self.service.parameter_readbacks[self.device_id]["primary_output_priority"]["value"], "sbu")
-        self.assertNotIn(self.device_id, self.service._settings_observed)
+        # Complete command preflight is an observation; field readback does not
+        # make that pre-write group a current post-write observation.
+        self.assertIn(self.device_id, self.service._settings_observed)
+        self.assertNotIn(self.device_id, self.service._settings_sessions)
         self.service._disconnect(self.holder)
         self.storage.set_mode(self.device_id, "monitoring")
         self.assertEqual(await self.apply("one"), a)

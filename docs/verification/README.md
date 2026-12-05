@@ -6,13 +6,41 @@ See the [testing guide](../development/testing.md) for reproducible checks.
 
 ## Source candidate 1.0.1
 
-- Integration **1.0.1**, panel **0.26.0**; ledger/incident schemas unchanged.
+- Integration **1.0.1**, panel **0.28.0**; ledger/incident schemas unchanged.
 - Current component fingerprint:
-  `6816a1a6337b7ae90843a21dc74148a2e8a761cf35434fc67be5ee2edd429dd5`.
-- Current offline suite: **275 cases, 274 passed, one TCP502 skip**; HA integration
-  suite: **38 passed**. Endpoint coverage includes durable deduplication, timeout
+  `43c51305b504e2ba3994ac4a52a6de850f8adccc689408d7a14503558072f816`.
+- Current offline suite: **293 cases, 292 passed, one TCP502 skip**; HA integration
+  suite: **42 passed**. Endpoint coverage includes durable deduplication, timeout
   after effect, restart recovery, identity/route/baseline/DNS rejection, mismatched
   readback, owner replacement and the constrained binary management reply mapping.
+- Recovery coverage checks bounded presentation grace without extending strict
+  observation freshness, nonrenewing deadlines, policy/profile/transport barriers,
+  expiry notifications, pre-send cancellation, fresh baseline conflicts, one-send
+  deduplication and bounded three-second read backoff. HA tests verify native state
+  and strict attributes; Chromium checks draft retention and expiry without replay.
+- Command-cache coverage verifies that preflight refusals retain observed settings,
+  confirmed writes retain other controls during refresh, and cancellation after send
+  removes the live-command display exemption without clearing the unresolved barrier.
+  Queue expiry is tested before execution, including a duplicate UUID with an existing
+  durable record. Backup-time entity synchronization skips the frozen database.
+- Frequency classification tests cover inclusive 49.7/50.3 Hz boundaries, exactly 20%,
+  time weighting rather than sample counts, rolling recovery, unchanged readings,
+  invalid data, missing input, observation gaps and HA expiry notifications.
+- On the reference installation, a deliberate baseline conflict retained fresh
+  settings and controls. A backlight change and restoration were both independently
+  confirmed with one send each: 37 observation samples contained no unavailable
+  native control or control-availability result. The frequency sensor reached
+  `stable` with a complete 60-second window and 0% outside range. Existing entity IDs
+  and maintenance preferences were preserved; served panel hashes matched the
+  candidate for both identity and browser-style compression requests.
+  This short check is not a long-duration connection reliability result.
+- Automatic owner selection is covered in both AT/binary directions and with two
+  loopback TCP paths: a 20-second preferred-path wait, immediate same-path return,
+  no deadline extension on failed reconnects, bounded fallback, no late preemption,
+  explicit policy precedence and deferred callback bootstrap while awaiting redirect.
+  The current candidate was read back on the active reference installation, with
+  fresh telemetry/settings and no unresolved operations. Natural-outage validation
+  of the preferred-path delay remains pending.
 - Connection uses one column with Method/Address/Review/Result steps,
   compact collection controls and collapsed maintenance. Recent changes moved to
   Overview; its old settings shortcut and standalone collector-operation card were
@@ -25,11 +53,11 @@ See the [testing guide](../development/testing.md) for reproducible checks.
 - Journal export was checked with 405 records over three pages. A live production
   export returned all 2,201 retained records over 12 pages. The export fixes its
   count from the first page and does not silently stop after the first 200 records.
-- The source candidate was installed on test HA 2026.11.2 and production HA 2026.10.4.
+- The preceding panel 0.26.0 build was installed on both reference installations.
   Backend deployment included preimages, ledger backups, source readback and Core
   validation/restart; later JS/CSS changes were applied without restarting the runtime.
   The test installation remained passive. Both installations matched the current
-  component fingerprint, including identity and compressed-request frontend responses.
+   preceding component fingerprint, including identity and compressed-request frontend responses.
 - Live Chromium on both installations verified the one-column layout at
   360/390/768/1440 px and callback review without saving. On the active installation,
   a direct-address check read the collector and resolved a redirected hostname;

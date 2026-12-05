@@ -10,7 +10,7 @@ All manual command interfaces require an active HA administrator context. A miss
 user context does not authorize an external system caller. Native entities, services
 and WebSocket commands share the same executor rather than separate write paths.
 
-Effective editability requires a supported field/transport, fresh
+Execution requires a supported field/transport, fresh
 current-session evidence, no unresolved operation, and a valid baseline. Inferred
 profiles additionally require explicit permission bound to their definition digest,
 observed signature and route. Read-only diagnostic probes never grant that permission.
@@ -45,6 +45,11 @@ in-memory request -> durable accepted intent -> durable send claim
   possible-send work remains unresolved. No backup restores physical inverter state.
 - Readback confirms the reported parameter, not a physical transfer, charging effect,
   sound, relay movement or other hardware outcome.
+- Requests are serialized per device, without coalescing repeated keys. Waiting for
+  the command lock is limited to 30 seconds; execution after acquiring it has its
+  normal transaction deadlines. Queue expiry returns `command_queue_timeout` before
+  this caller enters execution. If its UUID already has a durable record, the API
+  returns that record instead; expiry never reclassifies another caller's send.
 
 Source-defined FC06/FC16 and PI30, PI30 MAX, PI18 and G-ASCII writes use these same boundaries.
 There is no arbitrary register/ASCII command API. See the
@@ -97,6 +102,55 @@ baseline. Individual readbacks do not renew the full group's clock/settings time
 Settings expiry signals are independent of telemetry expiry. Native entities keep
 unresolved checks in the executor and cache the barrier for presentation through
 async synchronization, never blocking entity properties with SQLite I/O.
+
+### Short collector recovery
+
+After an observed working session, native controls and Configuration retain their
+last confirmed values and editability for up to **30 seconds** during reconnection.
+The settings cache must also remain within its existing age limit. The grace period
+does not restart on repeated failed connections. Pausing, a policy/profile change,
+changed transport, unresolved operations, and missing values retain their barriers.
+Startup without an observed session does not get a grace period. A successful full
+preflight updates the observed settings even when validation or a caller-baseline
+check later refuses the request. Such refusals do not invalidate the observation.
+
+An actual send invalidates strict group freshness, but retains confirmed controls
+for up to 30 seconds while the next complete read refreshes the group. This is
+`refreshing`, distinct from `recovering`. The target's independent readback updates
+only that field; it does not refresh other fields or the group timestamp. Native
+entities keep their observed values while a command is actively executing and expose
+`command_active`; a second native admission is still blocked. An unresolved result
+after execution immediately restores the normal unresolved-operation barrier.
+
+`control_availability` and per-field `parameter_availability` describe this
+presentation/admission grace (`available`, `recovering`, `refreshing`, `remaining_seconds`,
+`blocked_reason`). `settings_freshness`, `settings_available`,
+`settings_current_session` and `parameter_freshness` remain strict evidence;
+they do not label a cached value as a current-session reading.
+The panel shows **Reconnecting** and preserves drafts. Native states retain the
+confirmed value and expose both control availability and strict observation attributes.
+
+A manual Apply during recovery may wait before any durable send admission, within
+the same bounded per-device command queue and recovery deadline. Normal connection
+recovery continues; the waiting command does not create a second polling owner.
+On a usable connection the executor independently checks current identity, policy,
+unresolved work and the exact caller baseline before its one write. Expiry or
+cancellation before admission sends nothing; a possible send is never retried.
+Transport transaction deadlines, telemetry expiry and automatic maintenance are unchanged.
+During this bounded recovery window, failed read cycles use a three-second backoff
+instead of progressing to ten/thirty seconds. The failure counter is retained and
+normal backoff resumes when the window expires. A timeout already closes its TCP
+session immediately; recovery does not reset the collector or interrupt a write.
+
+Automatic connection selection remembers the transport and listener of the last
+successful full settings read. After losing that owner, a different path remains
+passive for up to **20 seconds**, while the previous path may reconnect immediately.
+Failed reconnects do not renew that deadline. After it expires an alternate path
+may take ownership and must pass normal identity, route and settings checks.
+A late return of the old path never preempts a connected owner. Explicit connection
+changes clear this preference; explicit callback/redirect policies still take priority.
+Startup without a successful reading has no preferred-path delay. While waiting
+for a redirected path, automatic callback bootstrap is also deferred.
 
 Protocol 4 clock setters are implemented for `modbus_protocol_4` and accepted
 `smg_4` on AT and binary. Clock readback permits three seconds of error after accounting

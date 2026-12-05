@@ -15,6 +15,7 @@ import uuid
 from .identity import peer_allowed
 
 NETWORKS = tuple(IPv4Network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"))
+AUTO_RECOVERY_SECONDS = 20
 
 
 def local_ip(value):
@@ -70,9 +71,13 @@ class CallbackConnections:
         self.change_lock = asyncio.Lock()
         self.switching = set()
         self.identities = {}
+        self.preferred = {}
 
     def configure(self, records):
         updated = {key: options(**record) for key, record in records.items()}
+        for identity, device_id in self.identities.items():
+            if self.saved.get(device_id) != updated.get(device_id):
+                self.preferred.pop(identity, None)
         self.blocked = {key for key in self.blocked if self.saved.get(key) == updated.get(key) and key in updated}
         self.saved = updated
 
@@ -81,7 +86,31 @@ class CallbackConnections:
         if device_id in self.switching:
             return False
         config = self.saved.get(device_id)
-        return not config or self._route_matches(holder, config)
+        if config and config["method"] != "auto":
+            return self._route_matches(holder, config)
+        previous = self.preferred.get(holder["identity_sha256"])
+        if previous is None:
+            return True
+        if self._path(holder) == previous["path"]:
+            return True
+        if self.service._connected(previous["holder"]):
+            return False
+        self.owner_lost(previous["holder"])
+        return monotonic() - previous["lost_at"] >= AUTO_RECOVERY_SECONDS
+
+    @staticmethod
+    def _path(holder):
+        return (holder.get("dialect"), holder.get("listener_port"))
+
+    def remember_owner(self, holder):
+        """Only a successful full settings read renews the preferred path."""
+        self.preferred[holder["identity_sha256"]] = {
+            "holder": holder, "path": self._path(holder), "lost_at": None}
+
+    def owner_lost(self, holder):
+        previous = self.preferred.get(holder["identity_sha256"])
+        if previous and previous["holder"] is holder and previous["lost_at"] is None:
+            previous["lost_at"] = monotonic()
 
     def _route_matches(self, holder, config):
         if config["method"] == "auto":
@@ -177,6 +206,7 @@ class CallbackConnections:
                         # the old owner. Old sockets stay heartbeat-only.
                         persist(config)
                         self.saved[device_id] = config
+                        self.preferred.pop(identity, None)
                         self.identities[identity] = device_id
                         self.blocked.discard(device_id)
                         for record in self.requests.values():
@@ -340,6 +370,14 @@ class CallbackConnections:
         config = self.saved.get(device["device_id"])
         if not config or not config.get("collector_ip") or config["method"] == "redirect":
             return
+        previous = self.preferred.get(device["collector_sha256"])
+        if (config["method"] == "auto" and previous
+                and previous["path"][1] not in self.ports):
+            self.owner_lost(previous["holder"])
+            if monotonic() - previous["lost_at"] < AUTO_RECOVERY_SECONDS:
+                # Let the previous redirected path return before requesting a
+                # different callback path. Existing passive channels keep heartbeats.
+                return
         if monotonic() < self.next_attempt.get(device["device_id"], 0):
             return
         if device["device_id"] in self.blocked:

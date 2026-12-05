@@ -12,6 +12,12 @@ from .identity import at_query, parse_at_identity, peer_allowed
 from .drivers import fields_for
 
 UNSPECIFIED = object()
+CONTROL_RECOVERY_SECONDS = 30
+COMMAND_QUEUE_SECONDS = 30
+
+
+class CommandQueueTimeout(ValueError):
+    """This caller never acquired the executor; no send was attempted by it."""
 
 
 class CollectorService:
@@ -25,6 +31,8 @@ class CollectorService:
         self.connections = {}
         self.observation = None
         self.observations = {}
+        self.frequency_stability = {}
+        self._frequency_states = {}
         self.settings = {}
         self.settings_registers = {}
         self.parameter_readbacks = {}
@@ -57,6 +65,11 @@ class CollectorService:
         self._settings_sessions = {}
         self._parameter_observations = {}
         self._settings_availability = {}
+        self._control_samples = {}
+        self._control_recovery = {}
+        self._control_refresh = {}
+        self.active_writes = set()
+        self._control_availability = {}
         self.settings_refresh_interval = 30
         self.settings_observed_at = {}
         self.native_identity = {}
@@ -177,6 +190,7 @@ class CollectorService:
                                    "unexpected_byte_count", "crc_mismatch", "extra_inner_exception_bytes"))
 
     def _disconnect(self, holder):
+        self._begin_control_recovery(holder)
         holder["closed"].set()
         adapter = holder["reader"]
         if hasattr(adapter, "_closing_reason"):
@@ -508,6 +522,7 @@ class CollectorService:
             if "transport" in locals():
                 await transport.close()
             if "holder" in locals():
+                self._begin_control_recovery(holder)
                 key = holder["identity_sha256"]
                 if self.connections.get(key) is holder:
                     self.connections.pop(key, None)
@@ -823,6 +838,80 @@ class CollectorService:
                 "age_seconds": None if age is None else round(max(0, age), 1),
                 "ttl_seconds": ttl, "source": source, "blocked_reason": reason}
 
+    def _remember_controls(self, device, holder, settings):
+        """Presentation cache only; never current-session evidence for execution."""
+        identifier = device["device_id"]
+        self._control_samples[identifier] = {
+            "device": dict(device), "holder": holder, "values": dict(settings),
+            "observed": self._settings_observed[identifier],
+            "write_supported": self.transport_capabilities(device).get("inverter_write", False),
+        }
+        self._control_recovery.pop(identifier, None)
+        self._control_refresh.pop(identifier, None)
+        self.callback.remember_owner(holder)
+
+    def _remember_settings(self, device, holder, registers):
+        """Publish a complete successful read, including command preflight reads."""
+        from .parameters import decode_observed
+        identifier = device["device_id"]
+        settings = decode_observed(registers, fields_for(device["profile_id"]))
+        self.settings[identifier] = settings
+        self.settings_registers[identifier] = dict(registers)
+        self.parameter_readbacks.pop(identifier, None)
+        self._parameter_observations.pop(identifier, None)
+        self._settings_observed[identifier] = monotonic()
+        self._settings_sessions[identifier] = holder
+        self.settings_observed_at[identifier] = datetime.now(timezone.utc).isoformat()
+        self._remember_controls(device, holder, settings)
+        return settings
+
+    def _begin_control_recovery(self, holder):
+        self.callback.owner_lost(holder)
+        for identifier, sample in self._control_samples.items():
+            if sample["holder"] is holder:
+                # Repeated connection failures must not renew this deadline.
+                self._control_recovery.setdefault(identifier, monotonic())
+
+    def control_availability(self, device, key=None, *, now=None):
+        """Keep bounded cached controls visible while a short reconnection settles."""
+        now = monotonic() if now is None else now
+        fresh = self.settings_freshness(device, key, now=now)
+        reason = fresh["blocked_reason"]
+        capabilities = self.transport_capabilities(device)
+        if fresh["available"]:
+            available = bool(capabilities.get("inverter_write"))
+            return {"available": available, "recovering": False, "refreshing": False, "remaining_seconds": 0,
+                    "blocked_reason": None if available else "transport_write_unsupported"}
+        identifier = device["device_id"]
+        sample = self._control_samples.get(identifier)
+        began = self._control_recovery.get(identifier)
+        holder = self.connections.get(device["collector_sha256"])
+        refreshing = began is None and identifier in self._control_refresh
+        if refreshing:
+            began = self._control_refresh[identifier]
+        recovering = (
+            reason in ("collector_not_connected", "profile_not_verified",
+                       "settings_session_changed", "settings_not_observed")
+            and sample is not None and began is not None and not self._closing
+            and sample["write_supported"]
+            and 0 <= now - began < CONTROL_RECOVERY_SECONDS
+            and 0 <= now - sample["observed"] <= self.settings_ttl(device["poll_interval"])
+            and device["enabled"]
+            and device["profile_id"] == sample["device"]["profile_id"]
+            and device["policy_revision"] == sample["device"]["policy_revision"]
+            and not sample["holder"].get("profile_change_required")
+            and not (holder or {}).get("profile_change_required")
+            and (holder is None or holder.get("dialect") == sample["holder"].get("dialect"))
+            and identifier not in self.callback.switching
+            and device["collector_sha256"] not in self.profile_searches
+            and (key is None or (sample["values"].get(key) is not None
+                 and self.settings.get(identifier, {}).get(key) == sample["values"][key]))
+        )
+        return {"available": bool(recovering), "recovering": bool(recovering and not refreshing),
+                "refreshing": bool(recovering and refreshing),
+                "remaining_seconds": round(max(0, CONTROL_RECOVERY_SECONDS - (now - began)), 1) if recovering else 0,
+                "blocked_reason": None if recovering else reason}
+
     def _expire_observations(self):
         now = monotonic()
         availability = {key: observation.available(now, self.telemetry_ttl_for(key)) for key, observation in self.observations.items()}
@@ -833,9 +922,19 @@ class CollectorService:
                        **self._parameter_observations.get(device_id, {})}
             for key, (holder, stamp) in samples.items():
                 settings_availability[(device_id, key)] = self._settings_sample(holder, stamp, ttl, now)[:2]
-        if availability != self._availability or settings_availability != self._settings_availability:
+        controls = {}
+        for identifier, sample in self._control_samples.items():
+            if not self._connected(sample["holder"]):
+                self._begin_control_recovery(sample["holder"])
+            view = self.control_availability(sample["device"], now=now)
+            controls[identifier] = (view["available"], view["recovering"], view["refreshing"])
+        frequency = {key: tracker.view(now)["state"] for key, tracker in self.frequency_stability.items()}
+        if (availability != self._availability or settings_availability != self._settings_availability
+                or controls != self._control_availability or frequency != self._frequency_states):
             self._availability = availability
             self._settings_availability = settings_availability
+            self._control_availability = controls
+            self._frequency_states = frequency
             self._notify()
 
     async def _expiry_loop(self):
@@ -951,15 +1050,10 @@ class CollectorService:
                     try:
                         registers = await read_settings(holder["reader"], holder["writer"])
                         settings = decode_observed(registers,fields_for(device["profile_id"]))
-                        self.settings_registers[device_id] = registers
-                        self.parameter_readbacks.pop(device_id, None)
-                        self._parameter_observations.pop(device_id, None)
-                        self._settings_observed[device_id] = monotonic()
-                        self._settings_sessions[device_id] = holder
-                        self.settings_observed_at[device_id] = datetime.now(timezone.utc).isoformat()
                         settings_refreshed = True
                         holder["emit"]("settings_complete", values=settings)
                     except (ValueError, ConnectionError, TimeoutError) as error:
+                        self._begin_control_recovery(holder)
                         self._settings_observed.pop(device_id, None)
                         self._settings_sessions.pop(device_id, None)
                         if str(error) == "planned_tid_rotation":
@@ -969,6 +1063,9 @@ class CollectorService:
                         if not self._binary_frame_aligned(holder, error):
                             self._disconnect(holder)
                 await self._bind_holder_route(device_id, holder)
+                if settings_refreshed:
+                    current_device = await asyncio.to_thread(self.storage.device, device_id)
+                    settings = self._remember_settings(current_device, holder, registers)
         except BaseException as error:
             if str(error) in ("accepted_profile_fingerprint_changed","profile_native_protocol_mismatch","profile_identity_anchor_mismatch","accepted_profile_transport_changed"):
                 holder.update(profile_verified=False,profile_change_required=True)
@@ -979,6 +1076,8 @@ class CollectorService:
                 self._disconnect(holder)
             raise
         self.observations[device_id] = Observation(snapshot["values"], observed_at, observed_utc)
+        from .frequency import FrequencyStability
+        self.frequency_stability.setdefault(device_id, FrequencyStability()).observe(snapshot["values"], observed_at)
         self.native_identity[device_id] = {key: snapshot[key] for key in ("profile_id", "protocol_number", "model_code")}
         self.poll_cycles[device_id] += 1
         holder["emit"]("snapshot_complete", profile_id=snapshot["profile_id"], model_code=snapshot["model_code"], values=snapshot["values"])
@@ -1000,7 +1099,14 @@ class CollectorService:
         count = self._failures.get(device_id, 0) + 1
         self._failures[device_id] = count
         self._healthy[device_id] = 0
-        self._next_poll[device_id] = monotonic() + (3, 10, 30)[min(count, 3) - 1]
+        now = monotonic()
+        delay = (3, 10, 30)[min(count, 3) - 1]
+        began = self._control_recovery.get(device_id)
+        if began is not None and 0 <= now - began < CONTROL_RECOVERY_SECONDS:
+            # A recently working collector gets prompt read-only recovery instead
+            # of spending the whole UI grace period in exponential backoff.
+            delay = min(delay, 3)
+        self._next_poll[device_id] = now + delay
 
     def _remember_parameter(self, device_id, field, words, *, holder):
         from .parameters import decode_observed
@@ -1142,8 +1248,11 @@ class CollectorService:
             admission = await asyncio.to_thread(self.storage.device, device_id)
             revision = admission["policy_revision"] if admission is not None else None
             lock = self._command_lock(device_id)
-            async with asyncio.timeout(30):
-                await lock.acquire()
+            try:
+                async with asyncio.timeout(COMMAND_QUEUE_SECONDS):
+                    await lock.acquire()
+            except TimeoutError as error:
+                raise CommandQueueTimeout("command_queue_timeout") from error
             try:
                 return await self._apply(device_id, key, value, operation_id, clock_sync=clock_sync,
                                          revision=revision, expected_value=expected_value, actor_name=actor_name)
@@ -1187,6 +1296,32 @@ class CollectorService:
             raise ValueError("connection_change_in_progress")
         self._check_permission(device, field, clock_sync)
         words = encode_value(field, value)
+        if await asyncio.to_thread(self.storage.has_unresolved, device_id):
+            raise StorageError("device_busy_or_unresolved")
+        # Waiting is only before admission/send, on the ordinary bounded command
+        # path. Polling owns recovery; no extra physical poll or write replay.
+        wait_deadline = monotonic() + CONTROL_RECOVERY_SECONDS
+        waiting = False
+        while not clock_sync and self.control_availability(device, key)["recovering"]:
+            holder = self.connections.get(device["collector_sha256"])
+            if self._connected(holder) and self.transport_capabilities(device).get("inverter_write"):
+                break  # The executor below obtains its own fresh identity/baseline.
+            if monotonic() >= wait_deadline:
+                raise ConnectionError("collector_recovery_expired")
+            waiting = True
+            if await asyncio.to_thread(self.storage.has_unresolved, device_id):
+                raise StorageError("device_busy_or_unresolved")
+            if device["policy_revision"] != revision:
+                raise ValueError("permissions_changed")
+            await asyncio.sleep(.2)
+            device = await asyncio.to_thread(self.storage.device, device_id)
+            self._check_permission(device, field, clock_sync)
+        if device["policy_revision"] != revision:
+            raise ValueError("permissions_changed")
+        if device_id in self.callback.switching:
+            raise ValueError("connection_change_in_progress")
+        if waiting and not self.control_availability(device, key)["available"]:
+            raise ConnectionError("collector_recovery_expired")
         holder = self.connections.get(device["collector_sha256"])
         if not self._connected(holder):
             raise ConnectionError("collector_not_connected")
@@ -1215,8 +1350,8 @@ class CollectorService:
                 if (await asyncio.to_thread(self.storage.device, device_id))["policy_revision"] != revision:
                     raise ValueError("permissions_changed")
                 baseline_registers = await read_settings(holder["reader"], holder["writer"])
-                self._settings_sessions.pop(device_id, None)
-                baseline = decode_observed(baseline_registers,fields_for(device["profile_id"]))
+                baseline = self._remember_settings(current, holder, baseline_registers)
+                self._notify()
             except BaseException:
                 self._disconnect(holder)
                 raise
@@ -1245,6 +1380,7 @@ class CollectorService:
             sent = False
             admission_started = False
             claim_started = False
+            self.active_writes.add(device_id)
             try:
                 admission_started = True
                 send_options = {"send_value": send_value} if clock_sync else {}
@@ -1268,11 +1404,15 @@ class CollectorService:
                     raise ValueError("clock_target_expired")
                 sent = True
                 self._settings_sessions.pop(device_id, None)
+                self._control_refresh[device_id] = monotonic()
                 if write_plan is not None:
                     holder["reader"].pending_ascii_write=write_plan
                 await write_words(holder["reader"], holder["writer"], field.address, words)
                 observed, _, _ = await read_words(holder["reader"], holder["writer"], field.address, len(words))
                 actual = self._remember_parameter(device_id, field, observed, holder=holder)
+                sample = self._control_samples.get(device_id)
+                if sample is not None and sample["holder"] is holder:
+                    sample["values"][key] = actual
                 plan_matches=True
                 if write_plan is not None:
                     from .ascii_settings import readback_matches as plan_readback_matches
@@ -1305,6 +1445,9 @@ class CollectorService:
                 if isinstance(error, Exception):
                     await self.record_issue(error, device_id, "command", key)
                 raise
+            finally:
+                self.active_writes.discard(device_id)
+                self._notify()
 
     async def enroll(self, collector_sha256, name):
         holder=self.candidates.get(collector_sha256)
@@ -1350,9 +1493,12 @@ class CollectorService:
                 # A cancelled waiter may still have committed deletion. Publish the
                 # actual result; HA cleanup also runs at the next setup if interrupted.
                 if await asyncio.to_thread(self.storage.device, device_id) is None:
+                    self.callback.preferred.pop(device["collector_sha256"], None)
                     for cache in (self._enrolled_monotonic, self.observations, self.settings, self.settings_registers, self.parameter_readbacks, self._parameter_observations, self._settings_observed, self._settings_sessions, self._polled,
                                   self._failures, self._healthy, self._next_poll, self._availability, self.collection_enabled,
-                                  self._incident_devices, self._incident_last_context,
+                                  self._incident_devices, self._incident_last_context, self._control_samples,
+                                   self._control_recovery, self._control_refresh, self._control_availability,
+                                   self.frequency_stability, self._frequency_states,
                                   self.native_identity, self.settings_observed_at, self.poll_cycles, self.poll_errors, self._planned_reconnect, self.poll_duration_ms):
                         cache.pop(device_id, None)
                     holder = self.connections.get(device["collector_sha256"])
@@ -1522,6 +1668,8 @@ class CollectorService:
             device.update({"settings_" + key: freshness[key] for key in
                            ("available", "current_session", "age_seconds", "ttl_seconds", "blocked_reason")})
             device["parameter_freshness"] = {key: self.settings_freshness(device, key) for key in device["settings"]}
+            device["control_availability"] = self.control_availability(device)
+            device["parameter_availability"] = {key: self.control_availability(device, key) for key in device["settings"]}
             device["settings_refresh_interval"] = max(self.settings_refresh_interval, device["poll_interval"])
             device["unresolved"] = len(await asyncio.to_thread(self.storage.unresolved, device["device_id"]))
             device["operations"] = await asyncio.to_thread(self.storage.recent_operations, device["device_id"])

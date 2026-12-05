@@ -296,6 +296,87 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.service.connections[identity], holder)
         self.assertTrue(self.messages.empty())
 
+    async def test_auto_waits_for_previous_path_then_falls_back_without_preemption(self):
+        device = self.enrolled()
+        identity = device["collector_sha256"]
+        callback = self.service.callback
+        callback.identities[identity] = device["device_id"]
+        callback.configure({device["device_id"]: {**self.config, "method": "auto"}})
+        port = self.service.servers[0].sockets[0].getsockname()[1]
+        self.service.auxiliary_ports = set()
+
+        async def redirect():
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            self.clients.append(writer)
+            writer.write(b"AT+DTUPN:SWITCH-COLLECTOR\r\n")
+            await writer.drain()
+            return reader
+
+        await redirect()
+        old = await self.wait_owner(identity, port)
+        callback.remember_owner(old)  # Simulate the completed full settings read.
+        await callback.ensure_listener(self.config)
+        request = str(uuid.uuid4())
+        callback.requests[request] = {
+            "config": self.config, "expected_identity": identity, "device_id": device["device_id"],
+            "state": "waiting", "expires": float("inf")}
+        passive_reader, _ = await self.identify(b"SWITCH-COLLECTOR")
+        async with asyncio.timeout(3):
+            while len(self.service._channels.get(identity, [])) < 2:
+                await asyncio.sleep(.01)
+        with patch("custom_components.solar_inverter_bridge.core.callback.monotonic", return_value=1000) as clock:
+            self.service._disconnect(old)
+            await asyncio.sleep(.3)
+            self.assertFalse(self.service._connected(self.service.connections.get(identity)))
+            await callback.reconnect(device)
+            self.assertTrue(self.messages.empty(), "Do not request another path during redirect grace")
+            self.assertFalse(passive_reader._buffer, "Passive channel must not receive native requests")
+            await redirect()
+            replacement = await self.wait_owner(identity, port)
+            clock.return_value = 1010
+            self.service._disconnect(replacement)  # Failed reconnect must not extend 1020 deadline.
+            await asyncio.sleep(.3)
+            self.assertFalse(self.service._connected(self.service.connections.get(identity)))
+            clock.return_value = 1020
+            fallback = await self.wait_owner(identity, self.config["callback_port"])
+            callback.remember_owner(fallback)
+            await redirect()
+            await asyncio.sleep(.3)
+            self.assertIs(self.service.connections[identity], fallback, "Late old path must not preempt a live fallback")
+
+    def test_auto_transport_grace_is_bounded_and_explicit_policy_wins(self):
+        service = self.service
+        callback = service.callback
+        identity = "collector"
+        callback.identities[identity] = "d"
+        for dialect, port, other_dialect, other_port in (
+                ("at", 18899, "binary", 8899), ("binary", 8899, "at", 18899)):
+            holder = {"identity_sha256": identity, "dialect": dialect, "listener_port": port,
+                      "source": "127.0.0.1", "closed": asyncio.Event(),
+                      "writer": SimpleNamespace(is_closing=lambda: False, close=lambda: None),
+                      "reader": SimpleNamespace(at_eof=lambda: False)}
+            other = {**holder, "dialect": other_dialect, "listener_port": other_port}
+            callback.saved.clear()
+            service.connections[identity] = holder
+            callback.remember_owner(holder)
+            with patch("custom_components.solar_inverter_bridge.core.callback.monotonic", return_value=1000) as clock:
+                service._disconnect(holder)
+                self.assertFalse(callback.owner_allowed(other))
+                clock.return_value = 1019
+                service._disconnect(holder)
+                self.assertFalse(callback.owner_allowed(other))
+                self.assertTrue(callback.owner_allowed({**holder, "closed": asyncio.Event()}))
+                clock.return_value = 1020
+                self.assertTrue(callback.owner_allowed(other))
+                callback.switching.add("d")
+                self.assertFalse(callback.owner_allowed(other))
+                callback.switching.clear()
+                callback.saved["d"] = {"method": "redirect"}
+                callback.ports.add(8899)
+                self.assertFalse(callback.owner_allowed({**other, "listener_port": 8899}))
+                self.assertTrue(callback.owner_allowed({**other, "listener_port": 18899}))
+        service.connections.pop(identity, None)
+
     async def test_closed_callback_is_retryable_without_replaying_the_old_attempt(self):
         request = str(uuid.uuid4())
         await self.service.callback.connect(request, self.config)

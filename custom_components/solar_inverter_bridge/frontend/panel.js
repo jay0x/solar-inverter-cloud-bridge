@@ -92,12 +92,12 @@ class SolarInverterBridgePanel extends HTMLElement {
       if (this._routerHints?.[key]) hints.set(key, this._routerHints[key]);
     }
     hints.set("addresses", JSON.stringify(this._routerHints?.addresses || []));
-    return "/solar_inverter_bridge/routers.html?v=0.26.0#" + hints.toString();
+    return "/solar_inverter_bridge/routers.html?v=0.28.0#" + hints.toString();
   }
 
   async _loadCollectorDomains() {
     try {
-      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.26.0");
+      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.28.0");
       if (!response.ok) throw new Error("Domain catalogue unavailable");
       this._collectorDomains = await response.json();
     } catch (_) {
@@ -319,7 +319,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     try {
       this._operationResult(device, await this._hass.callWS(request));
     } catch (error) {
-      if (error.code === "request_rejected") {
+      if (["request_rejected", "command_queue_timeout"].includes(error.code)) {
         delete this._pending[device];
         this._saveDrafts();
       }
@@ -387,7 +387,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     const firstSetup = !selected && !devices.length;
     const support = this._wizard || selected ? "" : this._disclosure("home-help", "Diagnostics", this._compatibilityView(status, !firstSetup));
     const flowError = selected && this._tab === 'connection' && this._connectionFlow?.device === selected.device_id;
-    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.26.0"><div class="sib"></div>`;
+    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.28.0"><div class="sib"></div>`;
     this.querySelector(".sib").innerHTML = `<header class="appbar"><button class="icon-button" aria-label="Open Home Assistant menu" data-action="menu">${this._icon("menu")}</button>
       <img class="brand-logo" src="/solar_inverter_bridge/icon.png" srcset="/solar_inverter_bridge/icon@2x.png 2x" width="32" height="32" alt=""><span class="brand">Solar Inverter Cloud Bridge</span><span class="local-label">Local connection</span></header>
       <main class="${this._wizard || firstSetup ? "setup-layout" : ""}">${this._loadError || (this._error && !flowError) ? `<div class="banner attention" role="alert">${this._icon("info")}<span>${this._escape(this._errorMessage(this._loadError || this._error))}</span><button class="text-button" data-action="dismiss">Dismiss</button></div>` : ""}${body}${support}</main>${this._removeDialog(status)}`;
@@ -601,7 +601,9 @@ class SolarInverterBridgePanel extends HTMLElement {
       const rows = items.map(item => {
         const observed = settings[item.key] == null ? "Not observed" : this._valueLabel(settings[item.key]);
         const fresh = device.parameter_freshness?.[item.key]?.available ?? (device.settings_available !== false);
-        const editable = device.capabilities?.inverter_write !== false && fresh && device.enabled !== false && device.connected && settings[item.key] != null && item.execution_ready && this._reason(item) === "Editable" && !this._pending[device.device_id] && !device.unresolved;
+        const availability = device.parameter_availability?.[item.key];
+        const controlAvailable = availability?.available ?? (device.capabilities?.inverter_write !== false && fresh && device.connected);
+        const editable = controlAvailable && device.enabled !== false && settings[item.key] != null && item.execution_ready && this._reason(item) === "Editable" && !this._pending[device.device_id] && !device.unresolved;
         const desired = this._draft(device.device_id, item.key, settings[item.key] ?? "");
         const draft = `${device.device_id}:${item.key}`;
         const dirty = this._drafts[draft] != null && this._isDirty(item, desired, settings[item.key]);
@@ -635,7 +637,8 @@ class SolarInverterBridgePanel extends HTMLElement {
       }).join("");
       return `<section class="parameter-group"><div class="section-heading"><h3>${this._escape(group)}</h3><span>${items.length} settings</span></div>${rows}</section>`;
     }).join("");
-    return `${device.capability_reason ? `<div class="banner attention">${this._escape(device.capability_reason)}</div>` : ""}
+    return `${device.control_availability?.recovering ? '<div class="banner attention" role="status">Reconnecting to the collector. You can keep editing the last confirmed settings for up to 30 seconds. Apply waits for a usable connection and checks the current value before sending.</div>' : device.control_availability?.refreshing ? '<div class="banner attention" role="status">Refreshing settings after a command. Last confirmed values remain visible; every Apply independently checks the current value.</div>' : ""}
+      ${device.capability_reason ? `<div class="banner attention">${this._escape(device.capability_reason)}</div>` : ""}
       ${device.profile_layers ? `<section class="surface">${this._profileLayers(device.profile_layers)}</section>` : ""}
       ${device.profile_acceptance ? `<section class="surface"><h3>Accepted experimental profile</h3><p>Compatibility is inferred. The accepted profile enables its implemented writable settings. Readback confirms reported values, not a physical effect.</p>${device.profile_layers?.variants?.length ? `<label class="field-label" for="profile-variant">Protocol write dialect</label><select id="profile-variant" data-draft="${device.device_id}:profile_variant">${device.profile_layers.variants.map(v=>`<option value="${this._escape(v.id)}" ${this._draft(device.device_id,"profile_variant",device.profile_layers.selected_variant)===v.id ? "selected" : ""}>${this._escape(v.name)}</option>`).join("")}</select><p class="field-help">Select the dialect documented for your inverter, then recheck and review the proposal. Writes are never retried with a different command case.</p>` : ""}<button data-action="profile-recheck" data-device="${device.device_id}">Recheck this profile</button></section>` : ""}
       <section class="surface"><h3>Function availability and feedback</h3><p>Implemented controls are available even when your model or firmware has not been hardware-tested, after profile acceptance and fresh read checks. Check the reported result on the inverter. Share the model, firmware, attempted setting, and outcome through a compatibility report to help qualify it. A function without an implemented command cannot be enabled by a permission switch.</p><button data-action="compatibility-open">Collect compatibility report</button></section>
@@ -700,8 +703,9 @@ class SolarInverterBridgePanel extends HTMLElement {
 
   _statusChip(device) {
     const paused = device.enabled === false;
-    const fresh = !paused && device.connected && !device.stale;
-    const label = paused ? "Paused" : !device.connected ? "Offline" : device.stale ? "Waiting for data" : "Connected";
+    const recovering = device.control_availability?.recovering;
+    const fresh = !paused && !recovering && device.connected && !device.stale;
+    const label = paused ? "Paused" : recovering ? "Reconnecting" : !device.connected ? "Offline" : device.stale ? "Waiting for data" : "Connected";
     return `<span class="status-chip ${fresh ? "healthy" : "muted"}"><i class="status-dot ${fresh ? "online" : ""}"></i>${label}</span>`;
   }
 
@@ -1309,6 +1313,8 @@ class SolarInverterBridgePanel extends HTMLElement {
       operation_capacity_reached: "The operation journal is full. Monitoring is still available; download the journal for maintenance. Operation IDs are not deleted automatically.",
       storage_unavailable: "The bridge could not save its data. The request was not confirmed.",
       storage_backup_in_progress: "A Home Assistant backup is copying the bridge database. Try the change again when it finishes.",
+      collector_recovery_expired: "The collector did not recover in time. No change was sent. Your draft is retained; try again after the connection recovers.",
+      command_queue_timeout: "This request did not start execution within the 30-second queue wait. Your draft is retained. An earlier request with the same operation ID must be checked separately.",
       storage_corrupt: "The bridge database failed its integrity check and was not opened.",
     }[code] || code;
   }
@@ -1518,7 +1524,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     if (action === "journal") return this._downloadJournal();
     if (action === "download") {
       return this._call({type: "solar_inverter_bridge/diagnostics"}, diagnostic => {
-        diagnostic.frontend = {version: "0.26.0", view: this._tab};
+        diagnostic.frontend = {version: "0.28.0", view: this._tab};
         const url = URL.createObjectURL(new Blob([JSON.stringify(diagnostic, null, 2)], {type: "application/json"}));
         const link = document.createElement("a"); link.href = url; link.download = "solar-inverter-bridge-diagnostics.json"; link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);

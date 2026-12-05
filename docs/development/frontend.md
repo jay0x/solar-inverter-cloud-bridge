@@ -16,6 +16,10 @@ separate card, frontend plugin or framework build. Product strings are en-US.
 - Polling must not replace an active input/dropdown or steal focus through nested
   HA shadow roots. Drafts, caller-owned operation IDs and uncertain results survive
   reload. A lost response is not an automatic resend.
+- A short collector interruption uses the backend's bounded `parameter_availability`
+  grace without relabeling `parameter_freshness`. Cached settings stay editable for
+  up to 30 seconds; **Reconnecting** explains that Apply waits for a usable connection
+  and independently validates the baseline. Expiry disables edits but retains drafts.
 - Save buttons use the normal outline style when values match saved settings and
   the primary style while that section has changes. Reverting or successfully saving
   clears the highlight. Connection, collection, clock, recovery and network settings
@@ -34,7 +38,7 @@ separate card, frontend plugin or framework build. Product strings are en-US.
 
 ## Profile composition
 
-Panel 0.26.0 consumes the backend `profile_layers` description. Recognition,
+Panel 0.28.0 consumes the backend `profile_layers` description. Recognition,
 enrollment review, Configuration, Connection and catalog details show the common
 map separately from a required model extension and qualification evidence. A common-only candidate
 uses **Use common map** without requiring an exact model name. Required corrections

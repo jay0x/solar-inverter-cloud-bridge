@@ -11,6 +11,8 @@ from .const import DOMAIN
 from .core.catalogue import descriptors
 from .websocket_api import SIGNAL
 from .device_management import cleanup_removed_devices
+from .core.storage import StorageError
+from .core.frequency import DESCRIPTOR as FREQUENCY_DESCRIPTOR
 
 
 PARALLEL_UPDATES = 0
@@ -24,8 +26,13 @@ async def async_setup_entry(hass, entry, async_add_entities):
         runtime = getattr(entry, "runtime_data", None)
         if runtime is None:
             return
-        devices = await hass.async_add_executor_job(runtime["storage"].list_devices)
-        removed_ids = await hass.async_add_executor_job(runtime["storage"].removed_device_ids)
+        try:
+            devices = await hass.async_add_executor_job(runtime["storage"].list_devices)
+            removed_ids = await hass.async_add_executor_job(runtime["storage"].removed_device_ids)
+        except StorageError as error:
+            if str(error) != "storage_backup_in_progress":
+                raise
+            return
         if getattr(entry, "runtime_data", None) is not runtime:
             return
         active_ids = {device["device_id"] for device in devices}
@@ -34,11 +41,15 @@ async def async_setup_entry(hass, entry, async_add_entities):
         fresh = []
         for device in devices:
             entry.runtime_data["service"].collection_enabled[device["device_id"]] = device["enabled"]
-            for descriptor in descriptors(device["profile_id"]):
+            items = list(descriptors(device["profile_id"]))
+            if {"grid_frequency", "grid_voltage"} <= {item["key"] for item in items}:
+                items.append(FREQUENCY_DESCRIPTOR)
+            for descriptor in items:
                 key=(device["device_id"],descriptor["key"])
                 if key in added:continue
                 added.add(key)
-                fresh.append(BridgeSensor(entry,device,descriptor))
+                cls = FrequencyStabilitySensor if descriptor["key"] == "grid_frequency_stability" else BridgeSensor
+                fresh.append(cls(entry,device,descriptor))
         if fresh:
             async_add_entities(fresh)
 
@@ -87,5 +98,23 @@ class BridgeSensor(SensorEntity):
         else:
             self._attr_available = observation.values.get(self._key, {}).get("value") is not None
             self._attr_native_value = observation.values.get(self._key, {}).get("value")
+        if self.hass is not None:
+            self.async_write_ha_state()
+
+
+class FrequencyStabilitySensor(BridgeSensor):
+    """Derived quality, not an electrical protection or source detector."""
+
+    @callback
+    def _handle_update(self):
+        runtime = self._entry.runtime_data
+        if runtime is None:
+            return
+        service = runtime["service"]
+        tracker = service.frequency_stability.get(self._device_id)
+        view = tracker.view(monotonic()) if tracker else {"available": False, "state": None, "attributes": {}}
+        self._attr_available = view["available"] and service.collection_enabled.get(self._device_id, True)
+        self._attr_native_value = view["state"] if self._attr_available else None
+        self._attr_extra_state_attributes = view["attributes"]
         if self.hass is not None:
             self.async_write_ha_state()

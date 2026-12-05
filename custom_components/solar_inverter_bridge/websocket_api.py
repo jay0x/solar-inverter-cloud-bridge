@@ -320,6 +320,7 @@ async def ws_apply(hass, connection, msg):
             msg["device_id"], msg["key"], msg["value"], operation_id,
             actor_name=user.name if user and user.name else "Administrator", **baseline)
     except (ConnectionError, ValueError, TimeoutError, StorageError) as err:
+        from .core.session import CommandQueueTimeout
         if str(err) == "operation_id_conflict":
             connection.send_error(msg["id"], "operation_id_conflict", str(err))
             return
@@ -328,7 +329,8 @@ async def ws_apply(hass, connection, msg):
             connection.send_result(msg["id"], operation_view(record))
         else:
             # Storage timeouts may still commit later. Never label those unsent.
-            code = "request_rejected" if isinstance(err, ValueError) else "unknown_result"
+            code = ("command_queue_timeout" if isinstance(err, CommandQueueTimeout)
+                    else "request_rejected" if isinstance(err, ValueError) else "unknown_result")
             connection.send_error(msg["id"], code, str(err))
         return
     connection.send_result(msg["id"], operation_view(result))

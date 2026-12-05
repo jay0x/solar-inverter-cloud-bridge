@@ -80,14 +80,16 @@ class SettingsFreshnessTests(unittest.TestCase):
 class SettingsPollingTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = clock_fixture.BinaryClockExecutionTests.asyncSetUp
 
-    async def test_real_write_readback_does_not_refresh_group_or_cached_clock(self):
+    async def test_preflight_refreshes_observation_but_write_readback_is_field_only(self):
         from unittest.mock import AsyncMock
         device = self.storage.device(self.device_id)
         stamp = self.service._settings_observed[self.device_id]
         self.peer.registers[679] = 0
         result = await self.service.apply(self.device_id, "lcd_backlight", "always_on", "display")
         self.assertEqual(result["outcome"], "confirmed")
-        self.assertEqual(self.service._settings_observed[self.device_id], stamp)
+        self.assertGreater(self.service._settings_observed[self.device_id], stamp)
+        self.assertLessEqual(self.service._settings_observed[self.device_id],
+                             self.service._parameter_observations[self.device_id]["lcd_backlight"][1])
         self.assertFalse(self.service.settings_freshness(device)["available"])
         self.assertTrue(self.service.settings_freshness(device, "lcd_backlight")["available"])
         with patch.object(self.service, "_maybe_clock", new_callable=AsyncMock) as clock:

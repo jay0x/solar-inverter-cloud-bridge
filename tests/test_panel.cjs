@@ -332,7 +332,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     assert.equal(diagnostic.schema,2);
     assert.equal(diagnostic.parameter_inventory.length,51);
     assert.equal(diagnostic.recent_issues[0].register_address,630);
-    assert.equal(diagnostic.frontend.version,'0.26.0');
+    assert.equal(diagnostic.frontend.version,'0.28.0');
     console.log('PASS timestamped issue in HA time zone and backend diagnostics download');
     await page.evaluate(()=>{
       window.previousOps=state.devices[0].operations;
@@ -882,6 +882,68 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     });
     await refresh();
     console.log('PASS single-field freshness stays editable without making the full settings group fresh; unverified-feature feedback remains visible');
+
+    await page.evaluate(()=>{
+      window.beforeRecovery=structuredClone(state.devices[0]);
+      const d=state.devices[0];
+      d.settings.primary_output_priority='sub';
+      d.connected=false;d.settings_available=false;
+      d.control_availability={available:true,recovering:true,remaining_seconds:28};
+      d.parameter_availability={primary_output_priority:{available:true,recovering:true}};
+      testPanel._drafts={};testPanel._baselines={};testPanel._editingField=null;
+      testPanel._saveDrafts();
+    });
+    await refresh();
+    assert.match(await panel().innerText(),/Reconnecting to the collector/);
+    await page.locator('[data-action="edit"][data-value="primary_output_priority"]').click();
+    await page.locator('#edit-primary_output_priority').selectOption('sbu');
+    const callsBeforeRecovery=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/apply')).length);
+    await refresh();
+    assert.equal(await page.locator('#edit-primary_output_priority').inputValue(),'sbu');
+    assert.equal(await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/apply')).length),callsBeforeRecovery);
+    await page.evaluate(()=>{
+      const d=state.devices[0];d.control_availability={available:false,recovering:false};
+      d.parameter_availability.primary_output_priority={available:false,recovering:false};
+      testPanel._editingField=null;
+    });
+    await refresh();
+    assert.equal(await page.locator('[data-action="edit"][data-value="primary_output_priority"]').count(),0);
+    assert.equal(await page.evaluate(()=>testPanel._drafts['test-device:primary_output_priority']),'sbu');
+    await page.evaluate(()=>{
+      state.devices[0]=window.beforeRecovery;
+      testPanel._drafts={};testPanel._baselines={};testPanel._editingField=null;testPanel._saveDrafts();
+    });
+    await refresh();
+    console.log('PASS short reconnection retains editable cached values and drafts; expiry stops edits without replay');
+
+    await page.evaluate(()=>{
+      window.beforeRefresh=structuredClone(state.devices[0]);
+      const d=state.devices[0];
+      d.settings.primary_output_priority='sub';d.settings_available=false;
+      d.control_availability={available:true,recovering:false,refreshing:true};
+      d.parameter_availability={primary_output_priority:{available:true,refreshing:true}};
+      window.beforeQueueTimeoutWS=testPanel._hass.callWS;
+      testPanel._hass.callWS=async request=>{
+        if(request.type.endsWith('/apply')) throw {code:'command_queue_timeout',message:'command_queue_timeout'};
+        return window.beforeQueueTimeoutWS(request);
+      };
+    });
+    await refresh();
+    await page.evaluate(()=>testPanel._render());
+    assert.match(await panel().innerText(),/Refreshing settings after a command/);
+    await page.locator('[data-action="edit"][data-value="primary_output_priority"]').click();
+    await page.locator('#edit-primary_output_priority').selectOption('sbu');
+    await page.locator('[data-action="apply"][data-value="primary_output_priority"]').click();
+    await page.waitForFunction(()=>!testPanel._busy && testPanel._error.includes('30-second queue wait'));
+    assert.equal(await page.evaluate(()=>testPanel._pending['test-device']),undefined);
+    assert.equal(await page.evaluate(()=>testPanel._drafts['test-device:primary_output_priority']),'sbu');
+    await page.evaluate(()=>{
+      testPanel._hass.callWS=window.beforeQueueTimeoutWS;
+      state.devices[0]=window.beforeRefresh;
+      testPanel._drafts={};testPanel._baselines={};testPanel._editingField=null;testPanel._saveDrafts();
+    });
+    await refresh();
+    console.log('PASS post-write refresh retains controls; queue timeout preserves draft without pending replay');
 
     await page.evaluate(() => {window.originalTestDevices=structuredClone(state.devices);state.devices[0].capabilities={inverter_write:false,module_reset:false};state.devices[0].transport='binary';state.devices[0].capability_reason='Binary monitoring only';testPanel._navigate('sib/device/test-device/settings');});
     await refresh();

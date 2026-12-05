@@ -220,6 +220,153 @@ async def entry(hass, loopback_listeners):
     return item
 
 
+async def test_live_command_retains_native_state_but_uncertain_result_blocks(
+        hass, entry, settings_controls, hass_admin_user):
+    from homeassistant.helpers.entity_component import DATA_INSTANCES
+    identifier, holder, entities = settings_controls
+    storage, service = entry.runtime_data["storage"], entry.runtime_data["service"]
+    device = await hass.async_add_executor_job(storage.device, identifier)
+    service._remember_controls(device, holder, service.settings[identifier])
+    await hass.async_add_executor_job(storage.accept_operation, identifier, "busy-display",
+                                     {"key": "primary_output_priority", "value": "sbu"})
+    await hass.async_add_executor_job(storage.claim_send, "busy-display")
+    service.active_writes.add(identifier)
+    service._settings_sessions.pop(identifier)
+    service._control_refresh[identifier] = monotonic()
+    service._notify()
+    await hass.async_block_till_done()
+    state = hass.states.get(entities["primary_output_priority"])
+    assert state.state == "sub"
+    assert state.attributes["command_active"]
+    assert state.attributes["control_availability"]["refreshing"]
+    assert not state.attributes["settings_available"]
+    entity = hass.data[DATA_INSTANCES]["select"].get_entity(entities["primary_output_priority"])
+    entity.async_set_context(Context(user_id=hass_admin_user.id))
+    with pytest.raises(ServiceValidationError, match="device_busy_or_unresolved"):
+        await entity.async_select_option("sbu")
+    service.active_writes.discard(identifier)
+    service._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get(entities["primary_output_priority"]).state == "unavailable"
+    await hass.async_add_executor_job(lambda: storage.finish_operation(
+        "busy-display", state="completed", outcome="confirmed", unresolved=False, reason=None))
+    service._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get(entities["primary_output_priority"]).state == "sub"
+
+
+async def test_queue_timeout_api_is_explicit_but_existing_uuid_keeps_its_record(
+        hass, entry, settings_controls, hass_ws_client, monkeypatch):
+    import uuid
+    from custom_components.solar_inverter_bridge.core import session
+    identifier, _, _ = settings_controls
+    service, storage = entry.runtime_data["service"], entry.runtime_data["storage"]
+    client = await hass_ws_client(hass)
+    monkeypatch.setattr(session, "COMMAND_QUEUE_SECONDS", .02)
+    lock = service._command_lock(identifier)
+    await lock.acquire()
+    try:
+        request = {"type": DOMAIN + "/apply", "device_id": identifier, "key": "primary_output_priority",
+                   "value": "sbu", "expected_value": "sub", "operation_id": str(uuid.uuid4())}
+        await client.send_json_auto_id(request)
+        response = await client.receive_json()
+        assert response["error"] == {"code": "command_queue_timeout", "message": "command_queue_timeout"}
+        assert await hass.async_add_executor_job(storage.operation, request["operation_id"]) is None
+        # A duplicate caller timing out says nothing about an earlier admitted
+        # request with that UUID. Return its ledger evidence instead of no-send.
+        await hass.async_add_executor_job(storage.accept_operation, identifier, request["operation_id"],
+                                         {"key": "primary_output_priority", "value": "sbu"})
+        await hass.async_add_executor_job(storage.claim_send, request["operation_id"])
+        await client.send_json_auto_id(request)
+        response = await client.receive_json()
+        assert response["success"]
+        assert response["result"]["operation_id"] == request["operation_id"]
+        assert response["result"]["unresolved"]
+    finally:
+        lock.release()
+
+
+async def test_frequency_entity_registration_expiry_and_fresh_sample_reset(
+        hass, entry, settings_controls, monkeypatch):
+    from homeassistant.helpers import entity_registry as er
+    from custom_components.solar_inverter_bridge import sensor
+    from custom_components.solar_inverter_bridge.core import session
+    from custom_components.solar_inverter_bridge.core.frequency import FrequencyStability
+    identifier, _, _ = settings_controls
+    service = entry.runtime_data["service"]
+    entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, identifier + "_grid_frequency_stability")
+    assert entity_id is not None
+    tracker = service.frequency_stability[identifier] = FrequencyStability()
+    for stamp in range(0, 61, 5):
+        tracker.observe({"grid_frequency": {"value": 51}, "grid_voltage": {"value": 230}}, stamp)
+    now = 60
+    monkeypatch.setattr(sensor, "monotonic", lambda: now)
+    monkeypatch.setattr(session, "monotonic", lambda: now)
+    service._expire_observations()
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state.state == "unstable"
+    assert state.attributes["outside_percent"] == 100
+    assert state.attributes["device_class"] == "enum"
+    assert "unavailable" not in state.attributes["options"]
+    now = 81
+    service._expire_observations()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "unavailable"
+    tracker.observe({"grid_frequency": {"value": 50}, "grid_voltage": {"value": 230}}, now)
+    service._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "collecting"
+    now = 85
+    tracker.observe({"grid_frequency": {"value": 0}, "grid_voltage": {"value": 0}}, now)
+    service._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "no_input"
+
+
+async def test_native_controls_survive_short_recovery_but_keep_strict_observation(
+        hass, entry, settings_controls, hass_admin_user, monkeypatch):
+    from custom_components.solar_inverter_bridge.core import session
+    identifier, holder, entities = settings_controls
+    storage, service = entry.runtime_data["storage"], entry.runtime_data["service"]
+    device = await hass.async_add_executor_job(storage.device, identifier)
+    service._remember_controls(device, holder, service.settings[identifier])
+    now = monotonic()
+    monkeypatch.setattr(session, "monotonic", lambda: now)
+    apply = AsyncMock(return_value={"outcome": "confirmed", "unresolved": False})
+    monkeypatch.setattr(service, "apply", apply)
+    service._disconnect(holder)
+    service._expire_observations()
+    await hass.async_block_till_done()
+    state = hass.states.get(entities["primary_output_priority"])
+    assert state.state == "sub"
+    assert state.attributes["control_availability"]["recovering"]
+    assert not state.attributes["observation_freshness"]["available"]
+    assert not state.attributes["settings_current_session"]
+    status = (await service.status())["devices"][0]
+    assert not status["settings_available"]
+    assert status["parameter_availability"]["primary_output_priority"]["available"]
+    await hass.services.async_call("select", "select_option", {
+        "entity_id": entities["primary_output_priority"], "option": "sbu"},
+        blocking=True, context=Context(user_id=hass_admin_user.id))
+    apply.assert_awaited_once()
+    assert apply.call_args.kwargs["expected_value"] == "sub"
+    assert hass.states.get(entities["primary_output_priority"]).state == "sub"
+    now += 30
+    service._expire_observations()
+    await hass.async_block_till_done()
+    assert hass.states.get(entities["primary_output_priority"]).state == "unavailable"
+    replacement = {**holder, "closed": asyncio.Event(), "profile_verified": True}
+    service.connections["freshness"] = replacement
+    service._settings_sessions[identifier] = replacement
+    service._settings_observed[identifier] = now
+    service._remember_controls(device, replacement, service.settings[identifier])
+    service._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get(entities["primary_output_priority"]).state == "sub"
+    assert not hass.states.get(entities["primary_output_priority"]).attributes["control_availability"]["recovering"]
+
+
 async def test_brand_rename_preserves_custom_config_entry_title(hass,entry):
     hass.config_entries.async_update_entry(entry,title="My inverter collection")
     await hass.async_block_till_done()
@@ -426,7 +573,7 @@ async def test_inferred_profile_has_its_own_entities_inventory_and_explicit_cont
     await hass.async_block_till_done()
     registry=er.async_get(hass)
     managed=[e for e in registry.entities.values() if e.unique_id.startswith(identifier+"_")]
-    assert sum(e.domain=="sensor" for e in managed)==17
+    assert sum(e.domain=="sensor" for e in managed)==18
     assert sum(e.domain=="select" for e in managed)==13
     assert sum(e.domain=="number" for e in managed)==7
     assert not any(e.domain=="time" for e in managed)
@@ -975,7 +1122,7 @@ async def test_registry_name_overrides_the_enrollment_name(hass, entry, hass_ws_
     assert shown["name"] == "Renamed by HA"
     assert shown["ha_device_id"] == registered.id
     assert shown["ha_device_id"] != device_id
-    assert len(shown["ha_sensors"]) == 35
+    assert len(shown["ha_sensors"]) == 36
     sensor = next(item for item in shown["ha_sensors"] if item["entity_id"] == "sensor.renamed_roof_pv")
     assert sensor == {"key": "pv_power", "entity_id": "sensor.renamed_roof_pv", "entity_category": None,
                       "name": "Roof PV", "state": "123.4", "unit": "W", "has_state": True, "disabled": False}
@@ -988,21 +1135,29 @@ async def test_registry_name_overrides_the_enrollment_name(hass, entry, hass_ws_
     assert "control_mode" not in entry.options
 
 
-async def test_backup_platform_freezes_and_releases_the_loaded_database(hass, entry):
+async def test_backup_platform_freezes_and_releases_the_loaded_database(hass, entry, caplog):
     from custom_components.solar_inverter_bridge.backup import async_post_backup, async_pre_backup
     from custom_components.solar_inverter_bridge.core.storage import StorageError
 
     storage = entry.runtime_data["storage"]
     device = await hass.async_add_executor_job(storage.enroll, "b" * 64, "Backup", "modbus_protocol_4")
+    entry.runtime_data["service"]._notify()
+    await hass.async_block_till_done()
     await async_pre_backup(hass)
     try:
         with pytest.raises(StorageError, match="storage_backup_in_progress"):
             await hass.async_add_executor_job(storage.set_mode, device, "control")
+        caplog.clear()
+        entry.runtime_data["service"]._notify()
+        await hass.async_block_till_done()
+        assert not [record for record in caplog.records if record.levelno >= 40]
     finally:
         await async_post_backup(hass)
     await hass.async_add_executor_job(storage.set_mode, device, "advanced")
     saved = await hass.async_add_executor_job(storage.device, device)
     assert saved["control_mode"] == "full"
+    entry.runtime_data["service"]._notify()
+    await hass.async_block_till_done()
 
 
 async def test_native_ha_brand_and_panel_use_the_same_mark(hass, entry, hass_client):

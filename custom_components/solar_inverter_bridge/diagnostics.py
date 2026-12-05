@@ -75,6 +75,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
                          "connection": {"connected": device["connected"], "channels": channels,
                                         "transport": device.get("transport"), "route": device.get("route")},
                          "capabilities": device.get("capabilities"), "capability_reason": device.get("capability_reason"),
+                         "control_availability": device["control_availability"],
                         "telemetry": {"available": device["enabled"] and not device["stale"], "observed_at": device["observed_at"], "age_seconds": device["age_seconds"],
                                        "ttl_seconds": device["telemetry_ttl_seconds"], "values": observation.values if observation else None},
                          "parameter_inventory": list(inventory(fields)),

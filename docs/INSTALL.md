@@ -1,6 +1,6 @@
 # Install and operate Solar Inverter Cloud Bridge
 
-This guide describes source candidate **1.0.1**, with panel **0.26.0**. The latest
+This guide describes source candidate **1.0.1**, with panel **0.28.0**. The latest
 published stable release is **1.0.0**; the guided connection editor and current
 layout described here are source-candidate features. Check the installed version
 and tagged release notes before using newly documented features. The integration runs
@@ -553,6 +553,28 @@ sensors can still show previously recorded data. Disabled entities without a liv
 HA state are marked as disabled. If Recorder is not loaded, **Details** opens
 the entity dialog and the panel explains that history requires Recorder.
 
+Profiles exposing grid voltage and frequency also provide **Grid frequency stability**
+(`grid_frequency_stability`). This sensor evaluates a **50 Hz** AC input:
+
+- The inclusive normal range is **49.7–50.3 Hz**, over a rolling **60-second** window.
+- **Unstable** means at least **20% of observed time** lies outside that range;
+  otherwise it is **Stable**. Exactly 20% is unstable. The calculation weights time,
+  not the number of samples, and uses successful telemetry polls even if unchanged.
+- **Collecting** lasts until at least 30 seconds and six observations are available.
+  Until a full minute is available, the percentage uses the observed duration.
+- **No input** requires a fresh zero input-voltage reading. Zero/missing frequency
+  with positive voltage is invalid data, not evidence that the AC input is absent.
+- Missing/invalid telemetry or a gap longer than 20 seconds makes the sensor
+  **Unavailable**. A new valid reading after a gap starts a new collection window.
+  Slow polling intervals may therefore prevent a classification.
+
+The window ends at the latest successful observation; no synthetic samples are
+added while waiting for the next poll. Attributes include observed duration, sample
+count, out-of-range time/percentage, minimum, maximum, mean and standard deviation.
+History belongs to Recorder; the live window starts over after a restart. This is
+frequency quality, not a generator detector or a complete power-quality measurement.
+It is a fixed 50 Hz assessment, not an automatic 50/60 Hz nominal-frequency selector.
+
 On **Overview**, select a reading in **Live power** or **At a glance** to open the
 same native HA history/details dialog; no separate History button is needed there.
 The links follow the entity registry, including renamed sensors. Missing or disabled
@@ -581,10 +603,32 @@ controls unavailable. Inferred profiles require explicit profile acceptance; onl
 their own fields/entities are created. Maintenance preferences stay configurable;
 the panel distinguishes missing commands from a temporarily unqualified session. Use the Bridge
 panel to inspect all parameter readings even when editing is blocked.
-Full settings must belong to the current verified session and remain within their
-TTL. A fresh single-field readback makes only that field current. Native controls
-become unavailable on disconnect, session change, expiry, pause or an unresolved
-operation; retained values are shown as last known in the panel.
+Settings used as current evidence must belong to the current verified session and
+remain within their TTL. A fresh single-field readback makes only that field current.
+For a short collector interruption, native controls and Configuration retain their
+last confirmed values and remain editable for up to **30 seconds**, within the
+existing settings age limit. The panel shows **Reconnecting**; drafts are retained.
+Apply can wait for connection recovery, then independently checks current settings
+and your original baseline before sending. A changed baseline is rejected.
+Longer outages, expired readings, pause, profile/policy changes and unresolved
+operations still block controls. The recovery period does not extend on repeated
+failed connections, and no uncertain write is automatically repeated.
+After a confirmed command, the other controls retain their confirmed values while
+the complete settings group is refreshed, also for at most 30 seconds. This is shown
+as **Refreshing settings**, not as a connection loss. A preflight refusal, including
+a changed baseline, keeps its successfully read observations. Strict freshness is
+still separate from display availability.
+Concurrent requests execute individually in queue order; repeated values are not
+coalesced. Waiting for the executor is limited to 30 seconds. A queue timeout is
+reported explicitly and preserves the panel draft; it does not automatically retry.
+Within that short recovery window, failed reads retry after a three-second pause;
+the normal increasing backoff resumes afterward. A timed-out TCP session is closed
+immediately, without waiting for the grace period to expire or rebooting the module.
+In **Auto** connection mode, Bridge first gives the previously working transport
+and listener up to **20 seconds** to reconnect before allowing another path to take
+over. This avoids switching between redirected AT and binary callback on a brief
+interruption. Failed reconnects do not extend the wait. The alternate path is still
+independently verified; a late old connection does not displace a connected owner.
 Undocumented numeric bounds represent wire format only. The number entity for full
 recovery uses 0 for that special value.
 Hardware read-only fields are not writable controls. Date/time correction stays
