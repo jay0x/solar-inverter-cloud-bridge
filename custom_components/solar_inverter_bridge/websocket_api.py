@@ -26,6 +26,11 @@ def async_register(hass):
     websocket_api.async_register_command(hass, ws_set_auto_reset)
     websocket_api.async_register_command(hass, ws_apply)
     websocket_api.async_register_command(hass, ws_get_operation)
+    websocket_api.async_register_command(hass, ws_inspect_operation)
+    websocket_api.async_register_command(hass, ws_recover_operation)
+    websocket_api.async_register_command(hass, ws_observe_bounded_recovery)
+    websocket_api.async_register_command(hass, ws_apply_bounded_recovery)
+    websocket_api.async_register_command(hass, ws_complete_bounded_recovery)
     websocket_api.async_register_command(hass, ws_configure_network)
     websocket_api.async_register_command(hass, ws_set_collection)
     websocket_api.async_register_command(hass, ws_accept_current_value)
@@ -97,7 +102,8 @@ def _field(key):
 async def _connection_options(hass, msg):
     from .core.callback import options
     from .network_hints import async_network_hints
-    config = options(msg["method"], msg["collector_ip"].strip(), msg["callback_host"].strip(), msg["callback_port"], msg["udp_port"])
+    config = options(msg["method"], msg["collector_ip"].strip(), msg["callback_host"].strip(),
+                     msg["callback_port"], msg["udp_port"], msg.get("preferred_transport", "last"))
     if config["collector_ip"] and config["method"] != "redirect":
         hints = await async_network_hints(hass)
         if config["callback_host"] not in {x["address"] for x in hints["addresses"]}:
@@ -110,6 +116,7 @@ async def _connection_options(hass, msg):
     vol.Required("device_id"): str,
     vol.Required("request_id"): OPERATION_ID,
     vol.Required("method"): vol.In(["auto", "callback", "redirect"]),
+    vol.Optional("preferred_transport"): vol.In(["last", "binary", "at"]),
     vol.Optional("collector_ip", default=""): str,
     vol.Optional("callback_host", default=""): str,
     vol.Optional("callback_port", default=8899): int,
@@ -138,6 +145,7 @@ async def ws_set_connection(hass, connection, msg):
     vol.Required("type"): "solar_inverter_bridge/connect_collector",
     vol.Required("request_id"): OPERATION_ID,
     vol.Optional("method", default="auto"): vol.In(["auto", "callback", "redirect"]),
+    vol.Optional("preferred_transport"): vol.In(["last", "binary", "at"]),
     vol.Optional("collector_ip", default=""): str,
     vol.Optional("callback_host", default=""): str,
     vol.Optional("callback_port", default=8899): int,
@@ -356,6 +364,105 @@ async def ws_get_operation(hass, connection, msg):
 
 
 @websocket_api.websocket_command({
+    vol.Required("type"): "solar_inverter_bridge/inspect_operation",
+    vol.Required("device_id"): str,
+    vol.Required("operation_id"): OPERATION_ID,
+    vol.Required("key"): str,
+    vol.Required("value"): vol.Any(str, int, float),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_inspect_operation(hass, connection, msg):
+    await _operation_recovery_api(hass, connection, msg, False)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "solar_inverter_bridge/recover_operation",
+    vol.Required("device_id"): str,
+    vol.Required("operation_id"): OPERATION_ID,
+    vol.Required("key"): str,
+    vol.Required("value"): vol.Any(str, int, float),
+    vol.Required("recovery_id"): OPERATION_ID,
+    vol.Required("replacement_intent_id"): OPERATION_ID,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_recover_operation(hass, connection, msg):
+    await _operation_recovery_api(hass, connection, msg, True)
+
+
+async def _operation_recovery_api(hass, connection, msg, recover):
+    entry = _runtime(hass)
+    if entry is None:
+        connection.send_error(msg["id"], "bridge_not_loaded", "bridge_not_loaded")
+        return
+    args = [msg[k] for k in ("device_id", "operation_id", "key", "value")]
+    service = entry.runtime_data["service"]
+    try:
+        if recover:
+            result = await service.recover_operation(*args, msg["recovery_id"], msg["replacement_intent_id"])
+        else:
+            result = await service.inspect_operation(*args)
+    except (StorageError, ValueError, TimeoutError) as error:
+        # A storage fault is not an absent operation or a successful recovery.
+        connection.send_error(msg["id"], "recovery_error", str(error))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "solar_inverter_bridge/observe_bounded_recovery",
+    vol.Required("device_id"): str, vol.Required("operation_id"): OPERATION_ID,
+    vol.Required("key"): str, vol.Required("value"): vol.Any(str, int, float),
+    vol.Required("recovery_id"): OPERATION_ID, vol.Required("replacement_intent_id"): OPERATION_ID,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_observe_bounded_recovery(hass, connection, msg):
+    await _bounded_api(hass, connection, msg, "observe_bounded_recovery",
+                       ("device_id", "operation_id", "key", "value", "recovery_id", "replacement_intent_id"))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "solar_inverter_bridge/apply_bounded_recovery",
+    vol.Required("device_id"): str, vol.Required("permit_id"): OPERATION_ID,
+    vol.Required("replacement_intent_id"): OPERATION_ID, vol.Required("operation_id"): OPERATION_ID,
+    vol.Required("key"): str, vol.Required("value"): vol.Any(str, int, float),
+    vol.Required("expected_value"): vol.Any(str, int, float),
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_apply_bounded_recovery(hass, connection, msg):
+    await _bounded_api(hass, connection, msg, "apply_bounded_recovery",
+                       ("device_id", "permit_id", "replacement_intent_id", "key", "value", "operation_id", "expected_value"))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "solar_inverter_bridge/complete_bounded_recovery",
+    vol.Required("device_id"): str, vol.Required("permit_id"): OPERATION_ID,
+    vol.Required("operation_id"): OPERATION_ID,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_complete_bounded_recovery(hass, connection, msg):
+    await _bounded_api(hass, connection, msg, "complete_bounded_recovery",
+                       ("device_id", "permit_id", "operation_id"))
+
+
+async def _bounded_api(hass, connection, msg, method, fields):
+    entry = _runtime(hass)
+    if entry is None:
+        connection.send_error(msg["id"], "bridge_not_loaded", "bridge_not_loaded")
+        return
+    try:
+        result = await getattr(entry.runtime_data["service"], method)(*(msg[key] for key in fields))
+    except (StorageError, ValueError, TimeoutError, ConnectionError) as error:
+        connection.send_error(msg["id"], "bounded_recovery_error", str(error))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command({
     vol.Required("type"): "solar_inverter_bridge/configure_network",
     vol.Required("allowed_sources"): [str],
     vol.Optional("bootstrap_preference"): vol.In(["auto", "at", "binary"]),
@@ -374,7 +481,7 @@ async def ws_configure_network(hass, connection, msg):
         return
     preference = msg.get("bootstrap_preference", entry.options.get("bootstrap_preference", "auto"))
     hass.config_entries.async_update_entry(entry, options={**entry.options, "allowed_sources": sources, "bootstrap_preference": preference})
-    entry.runtime_data["service"].sources = tuple(sources)
+    entry.runtime_data["service"].configure_sources(sources)
     entry.runtime_data["service"].set_bootstrap_preference(preference)
     connection.send_result(msg["id"], {"allowed_sources": sources})
 

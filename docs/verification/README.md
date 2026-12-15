@@ -4,13 +4,134 @@ Software checks, installation acceptance and physical-device evidence are separa
 The commands below do not establish support for every inverter or firmware.
 See the [testing guide](../development/testing.md) for reproducible checks.
 
-## Source candidate 1.0.1
+## Release 1.3.1
 
-- Integration **1.0.1**, panel **0.28.0**; ledger/incident schemas unchanged.
+- Fingerprint: `c66bddcc7ac2acbeb4713ab4726e8d561b731b4128f84da9d62c46357293b8a8`.
+  Panel 0.31.0; operation schema 5.
+- Loopback checks filled four passive slots, admitted an enrolled callback,
+  rejected additional duplicates and read fresh settings with one owner.
+  A short binary acknowledgment produced one write, an uncertain outcome
+  and retained diagnostic evidence. Adapter checks distinguished empty,
+  incomplete, extended, bad-CRC, negative and valid responses.
+- Offline: 354 passed, one skipped and one loopback setup timeout. All eight
+  pre-admission tests passed on rerun, including the affected case.
+  HA integration: **47 passed**. Panel and router suites passed on a local copy.
+  Reference installation verified the runtime fingerprint, retained outcomes,
+  configuration and a single Binary callback owner with fresh settings.
+  Prior capacity counters alone cannot identify the cause of an individual
+  reconnect delay, and earlier malformed acknowledgments cannot be reconstructed
+  without the original bytes.
+
+## Previous source baseline 1.3.0
+
+- Fingerprint: `5298b1998a467c67438214edcdd09b9c18be9fa56b867136fbd2ff74144fde45`.
+  Panel 0.31.0; operation schema 5.
+- Non-packaging offline suite on a verified local copy: **353 passed, 1 skipped**
+  (354 tests, 258.823 seconds). HA integration: **47 passed**. Panel and router
+  suites passed, including transport selection and connection history.
+- Simulated recovery checks cover bounded callback retries, a lost fallback
+  during probing, TID exhaustion and retained history, busy and unresolved
+  commands, model mismatch, and handover to both Binary and AT. Loopback
+  results do not establish device response times or continuous availability.
+- Reference installation: verified changed file hashes, served panel, retained
+  settings and registry, historical unknown result and single Binary callback
+  owner. The first full settings read followed the callback request by 6.81 s.
+  This startup observation does not qualify long-term reliability.
+
+## Previous source baseline 1.2.0
+
+- Fingerprint: `342065be1208faebf466c4c6d013bc6e7ca4e3642c9d5e0c8d2c96001c4ec56e`.
+  Panel 0.30.0; operation schema 5.
+- Non-packaging offline suite on a verified local copy: **347 passed, 1 skipped**
+  (348 tests, 258.613 seconds). HA integration: **47 passed**. Panel and router
+  suites passed, including the display of a superseded unknown result.
+- Synthetic regressions cover order across delayed lookups and cancellation,
+  queue admission, revoked and expired decisions, native sample identity, channel
+  revocation, queued vs. executing storage jobs, scheduler recovery, backup
+  cancellation, cross-runtime result retrieval and terminal recovery idempotence.
+  External-adapter checks confirmed zero writes on two preflight refusals and
+  cancellation immediately after a committed claim.
+- Reference installation: verified changed files and runtime fingerprint,
+  backup, configuration check, preserved entity IDs/options and historical
+  unknown result, both HTTP asset encodings and restored polling. No hardware
+  test writes were requested. This is not a long-duration stability test.
+
+## Previous source baseline 1.1.1
+
+- Fingerprint: `b0805510dbf6104e7edad7e86be5907a789fe6ab520327da6e5689b713c23f57`.
+- Ordinary pre-admission refusals now retain zero-send receipts. Tests cover
+  preflight timeouts, baseline conflicts, cancellation, restart, duplicate callers,
+  queue limits, storage failures and preservation of historical unknown fences.
+- HA integration suite: **46 passed**. Panel and router browser suites passed.
+- Targeted pre-admission, control recovery and admission/claim cancellation suite:
+  **22 passed**. Two simulated external-controller scenarios passed.
+- Full offline suite: **338 passed, 1 skipped** (339 tests, 238.191 seconds).
+  This run used a byte-identical copy of the runtime, tests and tools on a local
+  filesystem, with unchanged timeouts and ResourceWarnings treated as errors.
+  Earlier shared-filesystem runs encountered timer delays and timeouts; the
+  underlying cause of those delays was not conclusively established.
+- Reference-installation deployment verified the runtime fingerprint, schema 5,
+  preserved entity IDs/options and restored native readings. No hardware test
+  commands were sent; zero-send refusal behavior was verified in simulation.
+
+## Previous source baseline 1.1.0
+
+- Fingerprint: `0b3786727937ff2eccb06faae83b75d8a615b484ae2dc253490603cd7b84ff38`.
+- Explicit config-entry device/setting scope replaces installation-specific code.
+  Bounded recovery is disabled by default; the supported policy remains 60/1/60.
+- Sixteen focused bounded-recovery tests passed, including disabled scope,
+  revocation before send, disable/re-enable invalidation, retained result lookup
+  and read-only completion after revocation.
+- HA integration suite: **46 passed**, including option validation, persistence
+  across reload, selected device/setting scope and live runtime revocation.
+- Full non-packaging offline suite: **331 cases, 330 passed, one TCP502 skip**.
+  Documentation and whitespace checks passed.
+- Installation verification: runtime fingerprint and schema 5 matched; seven
+  changed source files, a consistent stopped-Core data backup and prior code were
+  verified. Explicit device/setting scope was saved and read back through the
+  options flow. All entity IDs, maintenance preferences and inverter settings
+  were preserved. The external controller returned to converged operation.
+  No recovery grants or physical test commands were requested during installation.
+
+## Previous source baseline 1.0.1
+
+### Bounded recovery extension
+
+- Candidate fingerprint:
+  `7cd1dea254ab017456157c3833116f0f2fb749d42c84403c0d3140916ae3c6b0`.
+- Offline: **327 cases, 326 passed, one TCP502 skip**. HA: **45 passed**.
+- Twelve bounded-recovery tests cover native observation windows, session/policy
+  changes, pause, expiration without renewal, single-use atomic admission, failed
+  transactions, duplicate requests, lost replies, cancellation/late ACK, restart,
+  forbidden retry chains, outside-scope parameters and confirmation before lifting
+  the device-wide fence. Active bounded commands are visible in UUID diagnostics.
+- WebSocket tests check argument binding, error responses and non-admin refusal.
+  Documentation and whitespace checks passed.
+- The candidate was installed with a consistent stopped-Core schema-4 data backup.
+  Runtime fingerprint, schema 5, eight source-file hashes, all entity IDs and
+  maintenance preferences were verified. Settings remained unchanged and fresh.
+  UUID inspection returned the expected absent/unknown result. Mutating endpoint
+  registration was checked through rejection of incomplete requests before handler
+  execution. No live bounded recovery or physical test writes were performed.
+
+### Strict recovery baseline
+
+- UUID recovery candidate fingerprint:
+  `9f07cfa1ea5e65edb8784437ea80c0b407c9a7f7dc68d3833fc98775a6f25e47`.
+  Ledger schema 5; panel 0.29.0. Ten focused fencing tests and 44 HA integration
+  tests passed. Full offline regression: 315 cases, 314 passed and one TCP502 skip.
+  No live recovery was invoked.
+  Coverage includes cancellation at the accept/claim boundary, missing queued IDs,
+  lost replies, late ACKs, opposite replacement goals, restart/deduplication,
+  foreign correlation, deleted history and transactional failure.
+
+### Installed automatic-resolution baseline
+
+- Integration **1.0.1**, panel **0.29.0**; ledger schema 4.
 - Current component fingerprint:
-  `43c51305b504e2ba3994ac4a52a6de850f8adccc689408d7a14503558072f816`.
-- Current offline suite: **293 cases, 292 passed, one TCP502 skip**; HA integration
-  suite: **42 passed**. Endpoint coverage includes durable deduplication, timeout
+  `dc80dfaa9db64a28100de5e87826bf5fa04bd7d5b284350d25d9a6854bd410aa`.
+- Current offline suite: **305 cases, 304 passed, one TCP502 skip**; HA integration
+  suite: **43 passed**. Endpoint coverage includes durable deduplication, timeout
   after effect, restart recovery, identity/route/baseline/DNS rejection, mismatched
   readback, owner replacement and the constrained binary management reply mapping.
 - Recovery coverage checks bounded presentation grace without extending strict
@@ -22,11 +143,27 @@ See the [testing guide](../development/testing.md) for reproducible checks.
   confirmed writes retain other controls during refresh, and cancellation after send
   removes the live-command display exemption without clearing the unresolved barrier.
   Queue expiry is tested before execution, including a duplicate UUID with an existing
-  durable record. Backup-time entity synchronization skips the frozen database.
+   durable record. Backup-time entity synchronization skips the frozen database.
+- Automatic-resolution tests reproduce the OP1 24-to-69 refusal, validated Modbus
+  negative acknowledgments on AT/binary paths, malformed/CRC replies and a readback
+  exception after an acknowledged write. Only definitive write refusals close as
+  `rejected`. Lost replies and mismatches accept consistent actual values without
+  replay, including after restart and reconnection. Tests cover changing/invalid
+  values, companion-register changes (including cache replacement during storage),
+  five-second spacing and bounded recovery independent of a 300-second poll pause.
+  HA verifies retained native values and restored admission; Chromium verifies
+  retained drafts, focused-editor unlocking and honest failure/actual-value messages.
+  These refusal and automatic-acceptance scenarios are simulated, not hardware
+  fault-injection qualification.
+- The automatic-resolution candidate was installed and read back on the reference
+  installation. Runtime fingerprint and served JS/CSS hashes matched; all 86 existing
+  entity IDs and maintenance preferences were retained. Settings were fresh, native
+  controls available and unresolved count zero. No hardware writes or induced
+  communication failures were used for this deployment check.
 - Frequency classification tests cover inclusive 49.7/50.3 Hz boundaries, exactly 20%,
   time weighting rather than sample counts, rolling recovery, unchanged readings,
   invalid data, missing input, observation gaps and HA expiry notifications.
-- On the reference installation, a deliberate baseline conflict retained fresh
+- On the preceding panel 0.28.0 reference build, a deliberate baseline conflict retained fresh
   settings and controls. A backlight change and restoration were both independently
   confirmed with one send each: 37 observation samples contained no unavailable
   native control or control-availability result. The frequency sensor reached
@@ -38,7 +175,7 @@ See the [testing guide](../development/testing.md) for reproducible checks.
   loopback TCP paths: a 20-second preferred-path wait, immediate same-path return,
   no deadline extension on failed reconnects, bounded fallback, no late preemption,
   explicit policy precedence and deferred callback bootstrap while awaiting redirect.
-  The current candidate was read back on the active reference installation, with
+   The preceding panel 0.28.0 build was read back on the active reference installation, with
   fresh telemetry/settings and no unresolved operations. Natural-outage validation
   of the preferred-path delay remains pending.
 - Connection uses one column with Method/Address/Review/Result steps,

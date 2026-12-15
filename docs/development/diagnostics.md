@@ -12,6 +12,26 @@ The base telemetry grace is 60 seconds, not the full TTL: the configured pause i
 added per device. Ordinary diagnostics omit rejected-payload hex along with raw wire
 frames; full protocol bytes remain an explicit compatibility export choice.
 
+## Connection history
+
+`core/link_history.py` keeps up to 256 events per enrollment in `link_events`,
+an additive SQLite table independent of the operation ledger. Status exposes
+12 recent events; diagnostics expose the retained timeline, current TID and
+queue health. Records include no IPs, serials or payloads. Recovery time uses
+the monotonic interval from the first owner loss to full settings on a new owner
+within the same runtime. A callback request records a send attempt, not delivery.
+Persistence uses a bounded queue and the storage worker. Pending events can be
+lost on abnormal exit; inspect the error and dropped counters.
+
+`channel_rejected` records the live channel count and the rejected path.
+`channel_admitted` distinguishes closing sockets from use of the callback
+reserve. Identification alone is not proof of admission or ownership.
+`binary_ack_invalid` records the transaction ID, address, error and actual
+inner reply length. Recent issues include expected length and function. The
+local diagnostic store retains at most 24 reply bytes per malformed ACK;
+normal HA diagnostic downloads omit the hex prefix. A malformed response
+still requires reconciliation and cannot authorize a resend.
+
 ## Capture contract
 
 - A 256-event operational ring retains redacted admission/decision context.
@@ -43,7 +63,7 @@ the synchronous worker lock. Initial-load cancellation and writer failure cannot
 leave a flush waiting for a nonexistent task.
 
 The additive diagnostic tables `incident_state` and `incident_records` use incident
-schema 1 and do not change ledger schema 4 or command recovery. Unknown diagnostic
+schema 1 and do not change ledger schema 5 or command recovery. Unknown diagnostic
 schemas are not overwritten. There is one pending and one in-flight snapshot;
 serialization and archive generation run off the event loop. Backup freeze retries
 are bounded and do not recursively produce incidents.

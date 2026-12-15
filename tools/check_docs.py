@@ -32,7 +32,7 @@ LINK = re.compile(r"(?<!!)\[[^\]\n]+\]\(([^)\n]+)\)")
 DEFINITION = re.compile(r"^\s{0,3}\[([^\]\n]+)\]:\s*<?([^\s>]+)>?.*$", re.MULTILINE)
 REFERENCE = re.compile(r"(?<!!)\[([^\]\n]+)\]\[([^\]\n]*)\]")
 CYRILLIC = re.compile(r"[\u0400-\u052f]")
-LOCAL_PATH = re.compile(r"/media/sf_smart_home/|/tmp/opencode/|private/(?:test-vm-|observation-)|root@192\.168\.")
+LOCAL_PATH = re.compile(r"/media/sf_[^/\s]+/|/tmp/[^/\s]+/|private/(?:test-vm-|observation-)|root@192\.168\.")
 PRIVATE_KEY = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
 JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b")
 

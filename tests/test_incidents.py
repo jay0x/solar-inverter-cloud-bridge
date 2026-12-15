@@ -958,7 +958,7 @@ class SQLiteRecorderTests(unittest.IsolatedAsyncioTestCase):
                 await recorder.close()
                 actual = await storage.async_call(lambda: storage.db.execute("SELECT schema, record FROM incident_state").fetchone())
                 self.assertEqual(actual, (99, "{}"))
-                self.assertEqual(await storage.async_call(lambda: storage.db.execute("PRAGMA user_version").fetchone()[0]), 4)
+                self.assertEqual(await storage.async_call(lambda: storage.db.execute("PRAGMA user_version").fetchone()[0]), 5)
             finally:
                 await asyncio.to_thread(storage.close)
 
@@ -997,7 +997,7 @@ class SQLiteRecorderTests(unittest.IsolatedAsyncioTestCase):
                 await recorder.arm(CONTEXT["device_id"], 24)
                 await recorder.close()
                 version = await storage.async_call(lambda: storage.db.execute("PRAGMA user_version").fetchone()[0])
-                self.assertEqual(version, 4)
+                self.assertEqual(version, 5)
             finally:
                 await asyncio.to_thread(storage.close)
             storage = await asyncio.to_thread(Storage, path)

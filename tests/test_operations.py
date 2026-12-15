@@ -37,6 +37,10 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.release_ack = asyncio.Event()
         self.release_ack.set()
         self.drop_ack = False
+        self.write_exception = None
+        self.readback_exception = None
+        self.ignore_write = False
+        self.corrupt_write_exception = False
         self.client_tasks = []
         self.commands = []
         await self.connect()
@@ -83,7 +87,11 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                         raise AssertionError("bad read request CRC")
                     address, count = int.from_bytes(rest[:2], "big"), int.from_bytes(rest[2:4], "big")
                     self.reads.append((address, count))
-                    writer.write(response_frame(tuple(self.registers.get(address + i, 0) for i in range(count))))
+                    if self.readback_exception and self.writes and count == 1 and address == self.writes[-1][0]:
+                        reply = bytes((header[0], 0x83, self.readback_exception))
+                        writer.write(reply + crc16(reply).to_bytes(2, "little"))
+                    else:
+                        writer.write(response_frame(tuple(self.registers.get(address + i, 0) for i in range(count))))
                 elif header[1] == 16:
                     meta = await reader.readexactly(5)
                     address, count = int.from_bytes(meta[:2], "big"), int.from_bytes(meta[2:4], "big")
@@ -93,13 +101,15 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                         raise AssertionError("bad write request CRC")
                     words = tuple(int.from_bytes(payload[i:i + 2], "big") for i in range(0, 2 * count, 2))
                     self.writes.append((address, words))
-                    self.registers.update({address + i: word for i, word in enumerate(words)})
+                    if not self.ignore_write and self.write_exception is None:
+                        self.registers.update({address + i: word for i, word in enumerate(words)})
                     self.write_seen.set()
                     await self.release_ack.wait()
                     if self.drop_ack:
                         return
-                    ack = header + meta[:4]
-                    writer.write(ack + crc16(ack).to_bytes(2, "little"))
+                    ack = bytes((header[0], 0x90, self.write_exception)) if self.write_exception else header + meta[:4]
+                    crc = crc16(ack) ^ (1 if self.corrupt_write_exception else 0)
+                    writer.write(ack + crc.to_bytes(2, "little"))
                 else:
                     raise AssertionError("unexpected request function")
                 await writer.drain()
@@ -327,6 +337,9 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             await task
         record = self.storage.operation("late-claim")
         self.assertEqual(record["outcome"], "not_sent")
+        self.assertEqual(record["write_attempts"], 0)
+        self.assertIn("send_claimed_at", record)
+        self.assertNotIn("send_intent_at", record)
         self.assertFalse(record["unresolved"])
         self.assertEqual(await self.apply("late-claim"), record)
         self.assertEqual(self.writes, [])
@@ -544,12 +557,16 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         task = self.apply("shutdown")
         await self.wait_write()
         await asyncio.wait_for(self.service.close(), 2)
-        self.assertTrue(task.cancelled())
+        with self.assertRaisesRegex(ConnectionError, "bridge_closing"):
+            await task
+        self.assertFalse(task.cancelled())
+        with self.assertRaisesRegex(ConnectionError, "bridge_closing"):
+            await self.apply("late-after-shutdown")
         await asyncio.to_thread(self.storage.close)
         self.storage = Storage(self.path)
         record = self.storage.operation("shutdown")
         self.assertTrue(record["unresolved"])
         self.assertEqual(record["write_attempts"], 1)
-        self.service.storage = self.storage
+        self.service = CollectorService(["127.0.0.1"], self.storage)
         self.assertEqual(await self.apply("shutdown"), record)
         self.assertEqual(len(self.writes), 1)

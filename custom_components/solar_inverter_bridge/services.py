@@ -99,7 +99,7 @@ def operation_view(record):
         **{key: record.get(key) for key in (
             "operation_id", "device_id", "state", "outcome", "reason", "resolution",
             "unresolved", "write_attempts", "created_at", "send_intent_at", "send_value",
-            "resolved_at", "last_observed_value", "last_observed_at",
+            "resolved_at", "completed_at", "last_observed_value", "last_observed_at",
         )},
     }
 

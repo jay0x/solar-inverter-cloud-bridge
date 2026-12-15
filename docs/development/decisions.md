@@ -11,6 +11,7 @@ These rules define the current product and its implementation boundaries.
 | Availability | Implemented writable settings are available after profile acceptance and fresh read checks; hardware R/O, transport and unresolved-operation barriers apply |
 | Numeric settings | Preserve exact scaling, encoding and known dependencies; wire limits are not manufacturer operating limits |
 | Commands | Persist intent and send claim before transmission; verify independently; never replay writes after reconnect/restart |
+| Bounded recovery | Disabled by default; explicit config-entry device/setting scope permits one externally planned replacement under residual risk, without changing historical outcome |
 | Compatibility | Recognize unlisted models from read evidence and offer source-defined profiles for explicit acceptance |
 | Profile binding | Bind acceptance to the definition digest, route and observed signature; changes require explicit recheck |
 | Data ownership | SQLite owns the ledger, Recorder owns measurement history, HA registries own names and overrides |

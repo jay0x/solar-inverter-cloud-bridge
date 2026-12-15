@@ -11,6 +11,7 @@ from .const import DOMAIN
 from .core.catalogue import descriptors
 from .websocket_api import SIGNAL
 from .device_management import cleanup_removed_devices
+from .inventory import async_inventory
 from .core.storage import StorageError
 from .core.frequency import DESCRIPTOR as FREQUENCY_DESCRIPTOR
 
@@ -27,8 +28,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         if runtime is None:
             return
         try:
-            devices = await hass.async_add_executor_job(runtime["storage"].list_devices)
-            removed_ids = await hass.async_add_executor_job(runtime["storage"].removed_device_ids)
+            devices, removed_ids = await async_inventory(hass, runtime)
         except StorageError as error:
             if str(error) != "storage_backup_in_progress":
                 raise
@@ -98,8 +98,11 @@ class BridgeSensor(SensorEntity):
         else:
             self._attr_available = observation.values.get(self._key, {}).get("value") is not None
             self._attr_native_value = observation.values.get(self._key, {}).get("value")
-        if self.hass is not None:
+        # A settings/incident update is not another telemetry measurement.
+        publication = (observation, self._attr_available, self._attr_native_value)
+        if self.hass is not None and publication != getattr(self, "_last_publication", None):
             self.async_write_ha_state()
+            self._last_publication = publication
 
 
 class FrequencyStabilitySensor(BridgeSensor):

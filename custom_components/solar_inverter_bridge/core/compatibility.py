@@ -110,7 +110,16 @@ class CompatibilityCapture:
     def snapshot(self, listeners, *, raw=False, build=None, context=None):
         self._expire()
         selected = self.events if self.report_id else self.recent
-        events = [{key: value for key, value in event.items() if raw or key != "wire_hex"} for event in selected]
+        fields = set("""id kind time monotonic before_collection session origin direction byte_count
+            collector_ref source_ref listener_port dialect basis code reason status attempt classification
+            profile_id family model_code protocol_number identity_method identity_length shared_source_ambiguity
+            function expected_function exception_code tid expected_tid length address parameter count slave
+            expected_route observed_route request_route response_route route register_address register_count
+            payload_kind payload_length payload command query words values queued_bytes received_bytes
+            elapsed_ms write snapshots enabled fingerprint requested_port port bound errno""".split())
+        if raw:
+            fields.add("wire_hex")
+        events = [{key: value for key, value in event.items() if key in fields} for event in selected]
         return {"schema": SCHEMA, "analyzer_version": ANALYZER_VERSION, "probe_catalogue": PROBES,
                 "report_id": self.report_id or str(uuid.uuid4()), "captured_at": utcnow(),
                 "build": build or {}, "description": dict(self.metadata), "listeners": [dict(item) for item in listeners],

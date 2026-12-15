@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 
 from custom_components.solar_inverter_bridge.core.ascii_settings import prepare
 from custom_components.solar_inverter_bridge.core.ascii_telemetry import decode_group
@@ -226,6 +227,32 @@ class AsciiExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.peer.piri[12]="545"
         self.assertEqual(await self.service.reconcile(self.device),[operation])
         self.assertEqual(len(self.peer.writes),before)
+
+    async def test_auto_acceptance_checks_companion_registers_and_preserves_mismatch(self):
+        await self.setup_profile("pi18")
+        self.peer.change_companion=True
+        result=await self.service.apply(self.device,"bulk_charging_voltage",56.4,"auto-companion")
+        self.assertEqual(result["outcome"],"readback_mismatch")
+        await self.service.reconcile(self.device)
+        self.service._reconcile_samples["auto-companion"]["stamp"]-=6
+        earlier = dict(self.adapter.latest_ascii_settings)
+        self.peer.piri[12]="546"
+        durable = self.service._durable
+
+        async def cache_changes_during_storage(function, *args, **kwargs):
+            result = await durable(function, *args, **kwargs)
+            if function == self.store.observe_operation:
+                self.adapter.latest_ascii_settings = earlier
+            return result
+
+        with patch.object(self.service, "_durable", cache_changes_during_storage):
+            self.assertEqual(await self.service.reconcile(self.device),[])
+        self.service._reconcile_samples["auto-companion"]["stamp"]-=6
+        self.assertEqual(await self.service.reconcile(self.device),["auto-companion"])
+        record=self.store.operation("auto-companion")
+        self.assertEqual(record["outcome"],"readback_mismatch")
+        self.assertEqual(record["resolution"],"auto_accepted_current_value")
+        self.assertEqual(len(self.peer.writes),1)
 
     async def test_pi18_current_choices_and_parallel_target_are_not_guessed(self):
         await self.setup_profile("pi18")

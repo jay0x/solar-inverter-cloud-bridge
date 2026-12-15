@@ -1,6 +1,8 @@
 """One SQLite connection owned by one worker thread."""
 
 from datetime import datetime, timezone
+from concurrent.futures import Future
+from time import monotonic
 import json
 import queue
 import sqlite3
@@ -9,6 +11,8 @@ import uuid
 
 from .policy import normalize_mode
 from .incident_store import IncidentStoreMixin
+from .recovery_store import RecoveryStoreMixin
+from .bounded_store import BoundedStoreMixin
 
 
 class StorageError(RuntimeError):
@@ -28,11 +32,12 @@ def _diagnostic_time(value):
 
 
 def _same_diagnostic(saved, record):
-    keys = ("device_id", "stage", "code", "parameter", "register_address", "function", "exception_code", "payload_hex")
+    keys = ("device_id", "stage", "code", "parameter", "register_address", "function", "exception_code", "payload_hex",
+            "ack_length", "ack_tid")
     return all(saved.get(key) == record.get(key) for key in keys)
 
 
-class Storage(IncidentStoreMixin):
+class Storage(BoundedStoreMixin, RecoveryStoreMixin, IncidentStoreMixin):
     def __init__(self, path, *, max_operations=100000, max_devices=16):
         self.path = str(path)
         self.max_operations = max_operations
@@ -40,6 +45,9 @@ class Storage(IncidentStoreMixin):
         self.queue = queue.Queue(maxsize=64)
         self.closed = False
         self.backup_active = False
+        self.backup_started = None
+        self.worker_metrics = {}
+        self.integrity_failed = False
         self._admit = threading.Lock()
         self._backup_release = None
         self._backup_finished = None
@@ -47,6 +55,8 @@ class Storage(IncidentStoreMixin):
         self.ready = threading.Event()
         self.thread.start()
         if not self.ready.wait(5):
+            self.closed = True
+            self.queue.put_nowait(None)  # A late startup must not orphan the worker.
             raise StorageError("storage_worker_unavailable")
         if getattr(self, "startup_error", None):
             self.thread.join(5)
@@ -58,7 +68,7 @@ class Storage(IncidentStoreMixin):
             integrity = self.db.execute("PRAGMA quick_check").fetchone()
             if integrity is None or integrity[0] != "ok":
                 raise StorageError("storage_corrupt")
-            if self.db.execute("PRAGMA user_version").fetchone()[0] > 4:
+            if self.db.execute("PRAGMA user_version").fetchone()[0] > 5:
                 raise StorageError("unsupported_storage_schema")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
@@ -79,6 +89,9 @@ class Storage(IncidentStoreMixin):
                 self.db.close()
                 return
             function, box, done, loop, future = item
+            if done is not None and not done.set_running_or_notify_cancel():
+                continue
+            started = monotonic()
             try:
                 result = function()
                 if future is not None:
@@ -91,14 +104,21 @@ class Storage(IncidentStoreMixin):
                 except sqlite3.Error:
                     pass
                 if isinstance(error, sqlite3.Error):
+                    if getattr(error, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                        self.integrity_failed = True
                     error = StorageError("storage_unavailable")
                 if future is not None:
                     loop.call_soon_threadsafe(self._deliver, future, None, error)
                 else:
                     box["error"] = error
             finally:
+                if box is not None and "queued_at" in box:
+                    name = getattr(function, "__qualname__", "job").split(".<locals>")[0]
+                    self.worker_metrics[name] = {
+                        "queue_ms": round((started - box["queued_at"]) * 1000, 1),
+                        "run_ms": round((monotonic() - started) * 1000, 1)}
                 if done is not None:
-                    done.set()
+                    done.set_result(None)
 
     @staticmethod
     def _deliver(future, result, error):
@@ -121,9 +141,17 @@ class Storage(IncidentStoreMixin):
             CREATE TABLE IF NOT EXISTS operations (
                 operation_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, state TEXT NOT NULL,
                 unresolved INTEGER NOT NULL, record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS operation_recoveries (
+                recovery_id TEXT PRIMARY KEY, request TEXT NOT NULL, result TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS bounded_permits (
+                permit_id TEXT PRIMARY KEY, old_operation_id TEXT NOT NULL, record TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS operations_device ON operations(device_id);
+            CREATE INDEX IF NOT EXISTS operations_pending ON operations(device_id) WHERE unresolved=1;
+            CREATE INDEX IF NOT EXISTS permits_old ON bounded_permits(old_operation_id);
             CREATE TABLE IF NOT EXISTS removed_devices (device_id TEXT PRIMARY KEY, removed_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS diagnostic_events (record TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS link_events (device_id TEXT NOT NULL, record TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS link_device ON link_events(device_id);
             CREATE TABLE IF NOT EXISTS collector_resets (collector_sha256 TEXT PRIMARY KEY, attempted_at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS device_routes (device_id TEXT PRIMARY KEY, route TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS profile_acceptances (device_id TEXT PRIMARY KEY, record TEXT NOT NULL);
@@ -145,7 +173,7 @@ class Storage(IncidentStoreMixin):
                 record = json.loads(raw)
                 record["allow_control"] = True
                 self.db.execute("UPDATE profile_acceptances SET record=? WHERE device_id=?", (json.dumps(record), device_id))
-        self.db.execute("PRAGMA user_version=4")
+        self.db.execute("PRAGMA user_version=5")
         self.db.commit()
 
     def _recover(self):
@@ -240,15 +268,26 @@ class Storage(IncidentStoreMixin):
         )
 
     def call(self, function, timeout=5):
-        box, done = {}, threading.Event()
+        if threading.current_thread() is self.thread:
+            return function()  # Nested reads inside one worker snapshot.
+        box, done = {"queued_at": monotonic()}, Future()
         with self._admit:
             if self.closed:
                 raise StorageError("storage_closed")
             if self.backup_active:
                 raise StorageError("storage_backup_in_progress")
-            self.queue.put((function, box, done, None, None), timeout=timeout)
-        if not done.wait(timeout):
-            raise StorageError("storage_timeout")
+            try:
+                self.queue.put((function, box, done, None, None), timeout=timeout)
+            except queue.Full as error:
+                raise StorageError("storage_busy") from error
+        try:
+            done.result(timeout=timeout)
+        except TimeoutError:
+            # Only a job atomically withdrawn BEFORE execution may time out.
+            # Once the worker owns it, wait for the real commit or rollback.
+            if done.cancel():
+                raise StorageError("storage_timeout") from None
+            done.result()
         if "error" in box:
             raise box["error"]
         return box.get("result")
@@ -267,7 +306,7 @@ class Storage(IncidentStoreMixin):
             if self.backup_active:
                 raise StorageError("storage_backup_in_progress")
             try:
-                self.queue.put_nowait((function, None, None, loop, future))
+                self.queue.put_nowait((function, {"queued_at": monotonic()}, None, loop, future))
             except queue.Full as error:
                 raise StorageError("storage_busy") from error
         finally:
@@ -302,7 +341,8 @@ class Storage(IncidentStoreMixin):
                 self._freeze_unsent_for_backup()
                 self.db.commit()
                 self.db.isolation_level = None
-                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise StorageError("storage_checkpoint_busy")
                 self.db.execute("BEGIN IMMEDIATE")
                 held = True
                 locked.set()
@@ -322,20 +362,25 @@ class Storage(IncidentStoreMixin):
                 self.db.isolation_level = previous_isolation
                 with self._admit:
                     self.backup_active = False
+                    self.backup_started = None
                     self._backup_release = None
                     self._backup_finished = None
                 finished.set()
 
         with self._admit:
+            if self.closed:
+                raise StorageError("storage_closed")
             if self.backup_active:
                 raise StorageError("backup_already_active")
             self.backup_active = True
+            self.backup_started = monotonic()
             self._backup_release = release
             self._backup_finished = finished
             try:
                 self.queue.put_nowait((job, {}, None, None, None))
             except queue.Full:
                 self.backup_active = False
+                self.backup_started = None
                 self._backup_release = None
                 self._backup_finished = None
                 raise StorageError("storage_busy")
@@ -360,14 +405,15 @@ class Storage(IncidentStoreMixin):
         return True
 
     def close(self):
-        if not self.closed:
+        with self._admit:
+            stop = not self.closed
             self.closed = True
-            with self._admit:
-                release = self._backup_release
+            release = self._backup_release
+        if stop:
             if release is not None:
                 release.set()
             self.queue.put(None)
-            self.thread.join(5)
+        self.thread.join()
 
     def installation_id(self):
         return self.call(lambda: self.db.execute("SELECT id FROM installation").fetchone()[0])
@@ -396,6 +442,22 @@ class Storage(IncidentStoreMixin):
                 "control_mode": row[4], "clock_sync": bool(row[5]), "poll_interval": row[6], "enabled": bool(row[7]),
                 "policy_revision": row[8], "auto_reset": bool(row[9]),
             } for row in rows]
+        return self.call(read)
+
+    def inventory(self, *, status=False):
+        """One queue slot, one consistent inventory for all HA platforms."""
+        def read():
+            devices = self.list_devices()
+            counts = dict(self.db.execute(
+                "SELECT device_id, COUNT(*) FROM operations WHERE unresolved=1 GROUP BY device_id"))
+            for device in devices:
+                identifier = device["device_id"]
+                device["unresolved"] = counts.get(identifier, 0)
+                if status:
+                    device["profile_acceptance"] = self.profile_acceptance(identifier)
+                    device["selected_route"] = self.selected_route(identifier)
+                    device["operations"] = self.recent_operations(identifier)
+            return devices, self.storage_summary() if status else self.removed_device_ids()
         return self.call(read)
 
     def device(self, device_id):
@@ -474,6 +536,7 @@ class Storage(IncidentStoreMixin):
             if self.db.execute("SELECT 1 FROM operations WHERE device_id=? AND (state != 'completed' OR unresolved=1)", (device_id,)).fetchone():
                 raise StorageError("device_busy_or_unresolved")
             self.db.execute("DELETE FROM devices WHERE device_id=?", (device_id,))
+            self.db.execute("DELETE FROM link_events WHERE device_id=?", (device_id,))
             self.db.execute("INSERT OR IGNORE INTO removed_devices VALUES (?, ?)", (device_id, datetime.now(timezone.utc).isoformat()))
             self.db.commit()
         self.call(write)
@@ -489,11 +552,14 @@ class Storage(IncidentStoreMixin):
                 if saved["device_id"] != device_id or saved["request"] != request:
                     raise StorageError("operation_id_conflict")
                 return saved
+            if self.integrity_failed:
+                raise StorageError("storage_corrupt")
             if self.db.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is None:
                 raise StorageError("device_missing")
             if self.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] >= self.max_operations:
                 raise StorageError("operation_capacity_reached")
-            if self.db.execute("SELECT 1 FROM operations WHERE device_id=? AND (state != 'completed' OR unresolved=1)", (device_id,)).fetchone():
+            old_id = self._bounded_admission(device_id, operation_id, request)
+            if self.db.execute("SELECT 1 FROM operations WHERE device_id=? AND operation_id!=? AND (state != 'completed' OR unresolved=1)", (device_id, old_id)).fetchone():
                 raise StorageError("device_busy_or_unresolved")
             record = {
                 "operation_id": operation_id, "device_id": device_id, "request": request,
@@ -516,15 +582,48 @@ class Storage(IncidentStoreMixin):
             return record
         return self.call(write)
 
+    def reject_before_admission(self, device_id, operation_id, request, reason, actor_name=None):
+        """Insert zero-send evidence only; never reinterpret an existing UUID."""
+        def write():
+            row = self.db.execute("SELECT record FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if row:
+                saved = json.loads(row[0])
+                if saved["device_id"] != device_id or saved["request"] != request:
+                    raise StorageError("operation_id_conflict")
+                return saved
+            if self.db.execute("SELECT 1 FROM devices WHERE device_id=?", (device_id,)).fetchone() is None:
+                raise StorageError("device_missing")
+            if self.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0] >= self.max_operations:
+                raise StorageError("operation_capacity_reached")
+            now = datetime.now(timezone.utc).isoformat()
+            record = {
+                "operation_id": operation_id, "device_id": device_id, "request": request,
+                "state": "completed", "outcome": "not_sent", "unresolved": False,
+                "write_attempts": 0, "created_at": now, "completed_at": now,
+                "reason": reason,
+            }
+            if actor_name:
+                record["actor_name"] = str(actor_name)[:80]
+            self.db.execute("INSERT INTO operations VALUES (?, ?, 'completed', 0, ?)",
+                            (operation_id, device_id, json.dumps(record)))
+            self.db.commit()
+            return record
+        return self.call(write)
+
     def claim_send(self, operation_id):
         def write():
+            if self.integrity_failed:
+                raise StorageError("storage_corrupt")
             row = self.db.execute("SELECT record FROM operations WHERE operation_id=? AND state='accepted'", (operation_id,)).fetchone()
             if row is None:
                 return False
             record = json.loads(row[0])
+            if record.get("recovery_fence"):
+                return False
+            old_id = self._bounded_claim_exclusion(record)
             if self.db.execute(
-                "SELECT 1 FROM operations WHERE device_id=? AND operation_id != ? AND unresolved=1",
-                (record["device_id"], operation_id),
+                "SELECT 1 FROM operations WHERE device_id=? AND operation_id != ? AND operation_id != ? AND unresolved=1",
+                (record["device_id"], operation_id, old_id),
             ).fetchone():
                 raise StorageError("device_busy_or_unresolved")
             record.update(state="sending", unresolved=True, write_attempts=1,
@@ -619,22 +718,66 @@ class Storage(IncidentStoreMixin):
                     "resolution": saved.get("resolution"), "unresolved": saved.get("unresolved"),
                     "write_attempts": saved.get("write_attempts"), "created_at": saved.get("created_at"),
                     "send_intent_at": saved.get("send_intent_at"), "resolved_at": saved.get("resolved_at"),
+                    "last_observed_value": saved.get("last_observed_value"),
+                    "last_observed_at": saved.get("last_observed_at"),
                 })
             return {"offset": offset, "limit": limit, "retained": retained, "max_operations": self.max_operations, "records": records}
         return self.call(read)
+
+    def link_history(self, device_id):
+        return self.call(lambda: [json.loads(row[0]) for row in self.db.execute(
+            "SELECT record FROM link_events WHERE device_id=? ORDER BY rowid", (device_id,))])
+
+    async def save_link_events(self, batch):
+        from .link_history import LIMIT
+        def write():
+            with self.db:
+                self.db.executemany(
+                    "INSERT INTO link_events SELECT ?, ? WHERE EXISTS (SELECT 1 FROM devices WHERE device_id=?)",
+                    [(key, json.dumps(row), key) for key, row in batch])
+                for key in {key for key, _ in batch}:
+                    self.db.execute(
+                        "DELETE FROM link_events WHERE device_id=? AND rowid NOT IN "
+                        "(SELECT rowid FROM link_events WHERE device_id=? ORDER BY rowid DESC LIMIT ?)",
+                        (key, key, LIMIT))
+        await self.async_call(write)
 
     def recent_diagnostics(self):
         return self.call(lambda: [json.loads(row[0]) for row in self.db.execute("SELECT record FROM diagnostic_events ORDER BY rowid")])
 
     def storage_summary(self):
         def read():
+            retained = self.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
             return {"schema": self.db.execute("PRAGMA user_version").fetchone()[0],
                     "saved_devices": self.db.execute("SELECT COUNT(*) FROM devices").fetchone()[0],
-                    "retained_operations": self.db.execute("SELECT COUNT(*) FROM operations").fetchone()[0],
+                    "retained_operations": retained, "remaining_operations": max(0, self.max_operations - retained),
+                    "capacity_warning": retained >= 0.8 * self.max_operations,
+                    "integrity_failed": self.integrity_failed, "worker_timings": dict(self.worker_metrics),
                     "unresolved_operations": self.db.execute("SELECT COUNT(*) FROM operations WHERE unresolved=1").fetchone()[0],
                     "max_devices": self.max_devices, "max_operations": self.max_operations,
                     "worker_queue_depth": self.queue.qsize(), "worker_queue_capacity": self.queue.maxsize}
         return self.call(read)
+
+    def finish_before_send(self, operation_id, device_id, request):
+        """Only the live owner may attest it never entered the transport."""
+        def write():
+            row = self.db.execute("SELECT record FROM operations WHERE operation_id=?", (operation_id,)).fetchone()
+            if not row:
+                raise StorageError("operation_missing")
+            record = json.loads(row[0])
+            if record["device_id"] != device_id or record["request"] != request:
+                raise StorageError("operation_id_conflict")
+            if record["state"] not in ("accepted", "sending") or record.get("recovery_fence"):
+                return record
+            record.update(state="completed", outcome="not_sent", unresolved=False,
+                          write_attempts=0, reason="send_not_started",
+                          completed_at=datetime.now(timezone.utc).isoformat())
+            if "send_intent_at" in record:
+                record["send_claimed_at"] = record.pop("send_intent_at")
+            self._save_record(record)
+            self.db.commit()
+            return record
+        return self.call(write)
 
     def finish_operation(self, operation_id, *, state, outcome, unresolved, reason):
         def write():
@@ -645,6 +788,10 @@ class Storage(IncidentStoreMixin):
             if record["state"] == "completed":
                 return record
             record.update(state=state, outcome=outcome, unresolved=unresolved, reason=reason)
+            if record.get("recovery_fence") and not record.get("recovery_excludes_execution"):
+                record["unresolved"] = True
+            if state == "completed":
+                record["completed_at"] = datetime.now(timezone.utc).isoformat()
             self._save_record(record)
             self.db.commit()
             return record
@@ -685,6 +832,8 @@ class Storage(IncidentStoreMixin):
             record = json.loads(row[0])
             if not record["unresolved"]:
                 return record
+            if record.get("recovery_fence"):
+                raise StorageError("operation_recovery_fenced")
             record.update(state="completed", unresolved=False, resolution=resolution,
                           resolved_at=datetime.now(timezone.utc).isoformat())
             if actor_id is not None:

@@ -25,9 +25,11 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             def datagram_received(self, data, addr):
                 messages.put_nowait(data)
         self.udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(Receiver, local_addr=("127.0.0.1", 0))
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
+        port = None
+        while port in (None, 18899, 38899):
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
         self.config = options("callback", "127.0.0.1", "127.0.0.1", port, self.udp.get_extra_info("sockname")[1])
         self.clients = []
 
@@ -650,7 +652,9 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             str(uuid.uuid4()), device["device_id"], {**self.config, "method": "redirect"}, lambda config: None))
         verify = None
         try:
-            self.assertIs(await asyncio.wait_for(lock.waiters.get(), 2), change)
+            owner = await asyncio.wait_for(lock.waiters.get(), 2)
+            self.assertIn(owner, self.service._commands)
+            self.assertIsNot(owner, change)
             with patch("custom_components.solar_inverter_bridge.core.exchange.read_snapshot", new_callable=AsyncMock) as read, \
                     patch.object(current["reader"], "send", new_callable=AsyncMock) as send:
                 verify = asyncio.create_task(self.service.verify(identity, discover=True))

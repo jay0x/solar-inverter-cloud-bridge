@@ -25,9 +25,10 @@ class SolarInverterBridgePanel extends HTMLElement {
         const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
         this._drafts = saved.drafts || {};
         this._pending = saved.pending || {};
-        this._results = saved.results || {};
+        this._results = {};
         this._baselines = saved.baselines || {};
         this._endpointOps = saved.endpointOps || {};
+        this._saveDrafts(); // Drop legacy completed results from browser storage.
       } catch (_) {
         this._error = "Saved drafts could not be loaded.";
       }
@@ -92,12 +93,12 @@ class SolarInverterBridgePanel extends HTMLElement {
       if (this._routerHints?.[key]) hints.set(key, this._routerHints[key]);
     }
     hints.set("addresses", JSON.stringify(this._routerHints?.addresses || []));
-    return "/solar_inverter_bridge/routers.html?v=0.28.0#" + hints.toString();
+    return "/solar_inverter_bridge/routers.html?v=0.31.0#" + hints.toString();
   }
 
   async _loadCollectorDomains() {
     try {
-      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.28.0");
+      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.31.0");
       if (!response.ok) throw new Error("Domain catalogue unavailable");
       this._collectorDomains = await response.json();
     } catch (_) {
@@ -151,7 +152,8 @@ class SolarInverterBridgePanel extends HTMLElement {
       const method = config.method || 'redirect';
       const ip = (config.collector_ip || '').trim();
       if (method === 'redirect') return JSON.stringify([method, ip]);
-      return JSON.stringify(ip ? [method, ip, (config.callback_host || '').trim(), Number(config.callback_port ?? 8899), Number(config.udp_port ?? 58899)] : [method, '']);
+      const preferred = method === 'auto' ? config.preferred_transport || 'last' : 'last';
+      return JSON.stringify(ip ? [method, preferred, ip, (config.callback_host || '').trim(), Number(config.callback_port ?? 8899), Number(config.udp_port ?? 58899)] : [method, preferred, '']);
     };
     const comparisons = {
       'clock': device => checked('clock-sync') !== Boolean(device.clock_sync),
@@ -181,6 +183,10 @@ class SolarInverterBridgePanel extends HTMLElement {
       recording.classList.toggle('unsaved', changed);
     }
     this._updateEndpointButtons();
+    this.querySelectorAll('[id^="edit-"][data-draft]').forEach(input => this._updateEditorActions(input, false));
+    this.querySelectorAll('[data-operation-recovery]').forEach(banner => {
+      banner.hidden = !this._status.devices.find(device => device.device_id === banner.dataset.operationRecovery)?.operation_recovery;
+    });
     const next = this.querySelector('[data-action="connection-next"]');
     if (next && this._connectionFlow?.step === 1) {
       const device = this._status.devices.find(d => d.device_id === this._connectionFlow.device);
@@ -214,10 +220,14 @@ class SolarInverterBridgePanel extends HTMLElement {
 
   _saveDrafts() {
     try {
-      localStorage.setItem(this._storageKey, JSON.stringify({drafts: this._drafts, baselines: this._baselines, pending: this._pending, results: this._results, endpointOps: this._endpointOps}));
+      const endpointOps = {};
+      for (const [id, op] of Object.entries(this._endpointOps)) {
+        if (op.request && (!op.result || op.result.unresolved)) endpointOps[id] = {request:op.request};
+      }
+      localStorage.setItem(this._storageKey, JSON.stringify({drafts: this._drafts, baselines: this._baselines, pending: this._pending, endpointOps}));
       return true;
     } catch (_) {
-      this._error = "Browser storage is unavailable. The request was not sent.";
+      this._error = "Browser storage is unavailable. Check the command journal for the operation result.";
       return false;
     }
   }
@@ -259,6 +269,7 @@ class SolarInverterBridgePanel extends HTMLElement {
       delete this._baselines[input.dataset.draft];
     }
     row.querySelector('[data-action="apply"]').hidden = !dirty || !input.checkValidity();
+    row.querySelector('[data-action="apply"]').disabled = Boolean(this._pending[device.device_id] || device.unresolved);
     row.classList.toggle("has-draft", dirty);
     const note = row.querySelector(".draft-note");
     if (note) note.hidden = !dirty;
@@ -285,7 +296,7 @@ class SolarInverterBridgePanel extends HTMLElement {
   }
 
   async _applyParameter(device, key) {
-    if (this._busy || this._pending[device]) return;
+    if (this._busy || this._pending[device] || this._status.devices.find(item => item.device_id === device)?.unresolved) return;
     const descriptor = this._parameters(device).find(item => item.key === key);
     const input = this.querySelector("#edit-" + key);
     if (!input.checkValidity()) { input.reportValidity(); return; }
@@ -310,6 +321,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     this._pending[device] = request;
     if (!this._saveDrafts()) {
       delete this._pending[device];
+      this._error = "Browser storage is unavailable. The request was not sent.";
       this._render();
       return;
     }
@@ -348,7 +360,11 @@ class SolarInverterBridgePanel extends HTMLElement {
     const previousLabel = previous == null || previous === next ? null : this._valueLabel(previous);
     if (record?.unresolved) return `${name} is waiting for confirmation`;
     if (record?.outcome === "not_sent") return `${name} was not changed`;
+    if (record?.outcome === "rejected") return `${name}: inverter rejected ${nextLabel ?? "the requested value"}. ${this._errorMessage(record.reason)}`;
+    if (record?.resolution === "auto_accepted_current_value") return `${name}: requested ${nextLabel ?? "change"} was not confirmed. Automatically kept observed ${this._valueLabel(record.last_observed_value)}; controls unlocked.`;
     if (record?.resolution === "accepted_current_value") return `${name} was left at ${this._valueLabel(record.last_observed_value)}`;
+    if (record?.resolution === "superseded_under_bounded_risk") return `${name}: original outcome unknown. A separate replacement was confirmed.`;
+    if (record?.outcome !== "confirmed" && record?.resolution !== "readback_matched") return `${name}: change not confirmed`;
     if (nextLabel && previousLabel) return `${name} changed from ${previousLabel} to ${nextLabel}`;
     if (nextLabel) return `${name} is now ${nextLabel}`;
     return name;
@@ -387,7 +403,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     const firstSetup = !selected && !devices.length;
     const support = this._wizard || selected ? "" : this._disclosure("home-help", "Diagnostics", this._compatibilityView(status, !firstSetup));
     const flowError = selected && this._tab === 'connection' && this._connectionFlow?.device === selected.device_id;
-    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.28.0"><div class="sib"></div>`;
+    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.31.0"><div class="sib"></div>`;
     this.querySelector(".sib").innerHTML = `<header class="appbar"><button class="icon-button" aria-label="Open Home Assistant menu" data-action="menu">${this._icon("menu")}</button>
       <img class="brand-logo" src="/solar_inverter_bridge/icon.png" srcset="/solar_inverter_bridge/icon@2x.png 2x" width="32" height="32" alt=""><span class="brand">Solar Inverter Cloud Bridge</span><span class="local-label">Local connection</span></header>
       <main class="${this._wizard || firstSetup ? "setup-layout" : ""}">${this._loadError || (this._error && !flowError) ? `<div class="banner attention" role="alert">${this._icon("info")}<span>${this._escape(this._errorMessage(this._loadError || this._error))}</span><button class="text-button" data-action="dismiss">Dismiss</button></div>` : ""}${body}${support}</main>${this._removeDialog(status)}`;
@@ -522,6 +538,14 @@ class SolarInverterBridgePanel extends HTMLElement {
         <p>Changes take effect on a new connection. Reconnect the collector's Wi-Fi or restart its Wi-Fi module through its app if supported. Cached DNS may take time to expire.</p>${this._discoveryView(status)}`)}`;
   }
 
+  _transportPreference(scope, saved) {
+    const preference = this._draft(scope, "preferred_transport", saved.preferred_transport || "last");
+    return `<label class="field-label" for="preferred-transport">Preferred transport in Automatic</label>
+      <select id="preferred-transport" data-draft="${this._escape(scope)}:preferred_transport">
+      ${[["last","Keep the working connection"],["binary","Prefer Binary"],["at","Prefer AT"]].map(([key,label])=>`<option value="${key}" ${preference===key?"selected":""}>${label}</option>`).join("")}</select>
+      <p class="field-help">For the native Protocol 4 profile, return to the selected transport between polls after checking identity. Binary can request a callback when a collector IP is saved. AT requires an incoming connection.</p>`;
+  }
+
   _connectionMethodForm(status, device = null) {
     const scope = device ? device.device_id + ":connection" : "setup";
     const saved = device?.connection_options || {};
@@ -531,6 +555,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     return `<div class="subsection"><h3>Connection method</h3>
       <label class="field-label" for="connection-method">How to connect</label><select id="connection-method" data-draft="${scope}:method">
       ${[["auto","Automatic"],["callback","Local connection (UDP callback)"],["redirect","Redirected cloud connection"]].map(([id,name])=>`<option value="${id}" ${method===id ? "selected" : ""}>${name}</option>`).join("")}</select>
+      ${this._transportPreference(scope, saved)}
       <label class="field-label" for="collector-ip">Wi-Fi collector IP address (optional in Automatic)</label>
       <input id="collector-ip" data-draft="${scope}:collector_ip" value="${this._escape(this._draft(scope,"collector_ip",saved.collector_ip || ""))}" placeholder="For example, 192.168.1.50" autocomplete="off">
       <p class="field-help">Automatic keeps a usable connection; with an IP it requests callback when disconnected. Without an IP it waits for a redirected connection. Local callback requires a reachable collector IP. Readings and supported controls both travel over TCP.</p>
@@ -603,7 +628,8 @@ class SolarInverterBridgePanel extends HTMLElement {
         const fresh = device.parameter_freshness?.[item.key]?.available ?? (device.settings_available !== false);
         const availability = device.parameter_availability?.[item.key];
         const controlAvailable = availability?.available ?? (device.capabilities?.inverter_write !== false && fresh && device.connected);
-        const editable = controlAvailable && device.enabled !== false && settings[item.key] != null && item.execution_ready && this._reason(item) === "Editable" && !this._pending[device.device_id] && !device.unresolved;
+        const awaiting = this._pending[device.device_id] || device.unresolved;
+        const editable = controlAvailable && device.enabled !== false && settings[item.key] != null && item.execution_ready && this._reason(item) === "Editable" && (!awaiting || device.operation_recovery);
         const desired = this._draft(device.device_id, item.key, settings[item.key] ?? "");
         const draft = `${device.device_id}:${item.key}`;
         const dirty = this._drafts[draft] != null && this._isDirty(item, desired, settings[item.key]);
@@ -623,7 +649,7 @@ class SolarInverterBridgePanel extends HTMLElement {
           const input = item.options
             ? `<select aria-label="${this._escape(item.name)} value" id="edit-${item.key}" data-draft="${draft}">${item.options.map(option => `<option value="${this._escape(option)}" ${desired === option ? "selected" : ""}>${this._escape(this._valueLabel(option))}</option>`).join("")}</select>`
             : `<input required aria-label="${this._escape(item.name)} value" id="edit-${item.key}" data-draft="${draft}" value="${this._escape(item.kind === "time" ? String(shown).slice(0, 5) : shown)}" ${item.kind === "number" ? `type="number" step="${item.step || 1}" ${bounds ? `min="${bounds[0]}" max="${bounds[1]}"` : ""}` : 'type="time" step="60"'}>`;
-          control = `<div class="editor-controls">${input}<button class="primary compact" data-action="apply" data-value="${item.key}" data-device="${device.device_id}" ${dirty ? "" : "hidden"}>Apply</button><button class="icon-button" data-action="discard" data-device="${device.device_id}" data-value="${item.key}" aria-label="Cancel editing ${this._escape(item.name)}" title="Cancel editing">${this._icon("close")}</button></div>
+          control = `<div class="editor-controls">${input}<button class="primary compact" data-action="apply" data-value="${item.key}" data-device="${device.device_id}" ${dirty ? "" : "hidden"} ${awaiting ? "disabled" : ""}>Apply</button><button class="icon-button" data-action="discard" data-device="${device.device_id}" data-value="${item.key}" aria-label="Cancel editing ${this._escape(item.name)}" title="Cancel editing">${this._icon("close")}</button></div>
             <small class="draft-note" ${dirty ? "" : "hidden"}>Unsaved · Current: ${this._escape(observed)}${unit}</small>
             ${limitsWarning ? `<small class="limits-note">${warningText}</small>` : ""}
             ${item.allowed_values ? `<small class="field-help">Supported values: ${item.allowed_values.map(v=>this._escape(v)).join(", ")}</small>` : ""}
@@ -639,6 +665,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     }).join("");
     return `${device.control_availability?.recovering ? '<div class="banner attention" role="status">Reconnecting to the collector. You can keep editing the last confirmed settings for up to 30 seconds. Apply waits for a usable connection and checks the current value before sending.</div>' : device.control_availability?.refreshing ? '<div class="banner attention" role="status">Refreshing settings after a command. Last confirmed values remain visible; every Apply independently checks the current value.</div>' : ""}
       ${device.capability_reason ? `<div class="banner attention">${this._escape(device.capability_reason)}</div>` : ""}
+      ${device.operation_recovery ? `<div class="banner attention" role="status" data-operation-recovery="${this._escape(device.device_id)}">${device.operation_recovery === "checking" ? "Checking the previous command by reading the inverter." : "Waiting for valid readback; automatic recovery resumes when readings return."} Two consistent readings at least five seconds apart automatically keep the actual value and unlock controls, even if the request was not applied. You can edit drafts while waiting. No write is repeated.</div>` : ""}
       ${device.profile_layers ? `<section class="surface">${this._profileLayers(device.profile_layers)}</section>` : ""}
       ${device.profile_acceptance ? `<section class="surface"><h3>Accepted experimental profile</h3><p>Compatibility is inferred. The accepted profile enables its implemented writable settings. Readback confirms reported values, not a physical effect.</p>${device.profile_layers?.variants?.length ? `<label class="field-label" for="profile-variant">Protocol write dialect</label><select id="profile-variant" data-draft="${device.device_id}:profile_variant">${device.profile_layers.variants.map(v=>`<option value="${this._escape(v.id)}" ${this._draft(device.device_id,"profile_variant",device.profile_layers.selected_variant)===v.id ? "selected" : ""}>${this._escape(v.name)}</option>`).join("")}</select><p class="field-help">Select the dialect documented for your inverter, then recheck and review the proposal. Writes are never retried with a different command case.</p>` : ""}<button data-action="profile-recheck" data-device="${device.device_id}">Recheck this profile</button></section>` : ""}
       <section class="surface"><h3>Function availability and feedback</h3><p>Implemented controls are available even when your model or firmware has not been hardware-tested, after profile acceptance and fresh read checks. Check the reported result on the inverter. Share the model, firmware, attempted setting, and outcome through a compatibility report to help qualify it. A function without an implemented command cannot be enabled by a permission switch.</p><button data-action="compatibility-open">Collect compatibility report</button></section>
@@ -861,7 +888,10 @@ class SolarInverterBridgePanel extends HTMLElement {
 
   async _endpointSend(device, request) {
     this._endpointOps[device] = {request: structuredClone(request)};
-    if (!this._saveDrafts()) throw new Error('Browser storage is unavailable. The request was not sent.');
+    if (!this._saveDrafts()) {
+      delete this._endpointOps[device];
+      throw new Error('Browser storage is unavailable. The request was not sent.');
+    }
     const result = await this._hass.callWS(request);
     this._endpointOps[device].result = result;
     this._saveDrafts();
@@ -965,7 +995,9 @@ class SolarInverterBridgePanel extends HTMLElement {
 
   _connectionConfig(device) {
     const scope=device.device_id+':connection', saved=device.connection_options || {};
-    return {method:this._draft(scope,'method',saved.method || 'redirect'),collector_ip:String(this._draft(scope,'collector_ip',saved.collector_ip || '')).trim(),
+    const method=this._draft(scope,'method',saved.method || 'redirect');
+    const preferred=this._draft(scope,'preferred_transport',saved.preferred_transport || 'last');
+    return {method,...(method==='auto' && preferred!=='last'?{preferred_transport:preferred}:{}),collector_ip:String(this._draft(scope,'collector_ip',saved.collector_ip || '')).trim(),
       callback_host:String(this._draft(scope,'callback_host',saved.callback_host || this._routerHints?.ha_ip || '')).trim(),
       callback_port:Number(this._draft(scope,'callback_port',saved.callback_port || 8899)),udp_port:Number(this._draft(scope,'udp_port',saved.udp_port || 58899))};
   }
@@ -988,7 +1020,8 @@ class SolarInverterBridgePanel extends HTMLElement {
     const flow=this._connectionFlow,id=device.device_id,esc=v=>this._escape(v),scope=id+':connection';
     const config=this._connectionConfig(device), step=flow.step, first=flow.endpointOnly?1:0;
     const rewrite=this._connectionWritesEndpoint(device);
-    const method={redirect:'Direct to Home Assistant',callback:'Local callback',auto:'Automatic'}[config.method];
+    const method={redirect:'Direct to Home Assistant',callback:'Local callback',auto:'Automatic'}[config.method] +
+      (config.preferred_transport ? ' · Prefer ' + (config.preferred_transport==='at'?'AT':'Binary') : '');
     const request=(status.connection_requests || []).find(r=>r.request_id===this._drafts[scope+':connection_request']);
     let content='';
     if(step===0) content=`<h3>Choose how to connect</h3><div class="connection-choices">
@@ -998,7 +1031,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     if(step===1) {
       if(config.method==='redirect' || flow.endpointOnly) content=`${!flow.endpointOnly ? `<label class="switch-label"><input id="connection-rewrite" type="checkbox" data-draft="${esc(scope)}:rewrite" ${rewrite?'checked':''}> Change the collector's server address</label><p class="field-help">Leave this unchecked when the existing server is already redirected to HA. Checking it opens an explicit address check and risk review.</p>`:''}
         ${rewrite?this._endpointEditor(device,'address'):`<h3>Use the existing server</h3><p>Only the bridge preference will change. Existing DNS/router routing must already bring the collector to this HA.</p><div class="detail-row"><span>Last reported server</span><strong>${esc(this._endpointObserved[id]?.endpoint || device.module?.cloud_assignment || 'Not read')}</strong></div>`}`;
-      else content=`<h3>Collector address</h3><label class="field-label" for="collector-ip">Wi-Fi collector IP address${config.method==='auto'?' (optional)':''}</label><input id="collector-ip" data-draft="${esc(scope)}:collector_ip" value="${esc(config.collector_ip)}" autocomplete="off"><p class="field-help">Use the collector's reachable LAN IP. The collector server address is not rewritten.</p>
+      else content=`<h3>Collector address</h3>${config.method==='auto'?this._transportPreference(scope,device.connection_options || {}):''}<label class="field-label" for="collector-ip">Wi-Fi collector IP address${config.method==='auto'?' (optional)':''}</label><input id="collector-ip" data-draft="${esc(scope)}:collector_ip" value="${esc(config.collector_ip)}" autocomplete="off"><p class="field-help">Use the collector's reachable LAN IP. The collector server address is not rewritten.</p>
         ${this._disclosure('connection-callback-advanced:'+id,'Advanced',`<label class="field-label" for="callback-host">Home Assistant LAN IP</label><input id="callback-host" data-draft="${esc(scope)}:callback_host" value="${esc(config.callback_host)}"><label class="field-label" for="callback-port">Callback TCP port</label><input id="callback-port" type="number" min="1024" max="65535" data-draft="${esc(scope)}:callback_port" value="${config.callback_port}"><label class="field-label" for="callback-udp-port">Collector UDP port</label><input id="callback-udp-port" type="number" min="1" max="65535" data-draft="${esc(scope)}:udp_port" value="${config.udp_port}">`)}`;
     }
     if(step===2) content=rewrite ? `${!this._connectionCanReview(device)?'<p class="banner attention">The address check expired or the draft changed. Go back and check it again.</p>':''}${this._endpointEditor(device,'review')}` : `<h3>Review connection</h3><div class="detail-row"><span>Method</span><strong>${esc(method)}</strong></div>${config.method!=='redirect'?`<div class="detail-row"><span>Collector</span><strong>${esc(config.collector_ip || 'No callback target')}</strong></div><div class="detail-row"><span>HA callback address</span><strong>${esc(config.callback_host)}:${config.callback_port}</strong></div>`:''}<p>${config.method==='redirect'?'Save selects the primary channel. The collector server and router settings are not written.':'Save requests callback when needed and verifies the collector identity. Depending on firmware, callback can affect its cloud connection.'}</p><p class="field-help">${device.enabled===false?'Collection is paused: this saves the preference without sending a callback.':'An existing exchange finishes before the new connection is selected.'}</p><button class="primary" data-action="save-connection" data-device="${esc(id)}" ${device.unresolved?'disabled':''}>Save connection</button>`;
@@ -1041,9 +1074,13 @@ class SolarInverterBridgePanel extends HTMLElement {
     const pending = this._pending[device.device_id] || device.unresolved;
     return `${pending ? this._operationView(device.device_id) : ""}
       <section class="surface" id="command-journal"><h2>Command journal</h2><p>Download all retained Bridge operation records across all inverters as JSON: operation IDs, requested values, outcomes and timestamps. This is not a raw TCP log.</p><p class="field-help">The maintenance journal can include private server addresses. Review it before sharing. Recent changes for this inverter are shown in Overview.</p><button data-action="journal" data-device="${device.device_id}">${this._icon("download")} Download full journal</button></section>
+      ${status.journal?.capacity_warning ? `<p class="banner attention">Operation journal nearing capacity: ${Number(status.journal.remaining_operations)} IDs left. Exporting does not free space.</p>` : ""}
+      <section class="surface"><h2>Browser storage</h2><p>Clear this user's drafts for all inverters on this browser. Pending requests and the server journal are retained.</p><button data-action="clear-browser-drafts">Clear saved drafts</button></section>
       <section class="surface"><div class="section-heading"><h2>Connection health</h2><span class="heading-actions"><button data-action="download" data-device="${device.device_id}">${this._icon("download")} Download diagnostics</button></span></div>
       <div class="detail-row"><span>Listening for collectors</span><strong>${status.listening ? "Yes" : "No"}</strong></div><div class="detail-row"><span>Unresolved operations</span><strong>${device.unresolved || 0}</strong></div>
       <div class="detail-row"><span>Retry delay</span><strong>${device.poll_backoff_seconds || 0}s</strong></div><div class="detail-row"><span>Rejected connections</span><strong>${status.rejected || 0}</strong></div>
+      ${device.last_tid != null ? `<div class="detail-row"><span>Binary transaction ID</span><strong>${Number(device.last_tid)} / 65535</strong></div>` : ""}
+      ${device.link_history?.length ? this._disclosure("link-history:"+device.device_id,"Connection history",device.link_history.slice().reverse().map(e=>`<div class="detail-row"><span>${this._escape(this._formatTime(e.at))}</span><strong>${this._escape([e.event,e.transport,e.port,e.reason,e.tid!=null?'TID '+e.tid:'',e.recovery_seconds!=null?e.recovery_seconds+' s':''].filter(Boolean).join(' · ').replaceAll('_',' '))}</strong></div>`).join("")) : ""}
       <div class="detail-row"><span>Last recorded issue</span><strong>${issue ? this._escape(this._issueLabel(issue.code)) : "None recorded"}${issue ? `<small class="history-time">${this._escape(this._formatTime(issue.occurred_at))}${issue.stage ? " · " + this._escape(this._valueLabel(issue.stage)) : ""}</small>` : ""}</strong></div>
         <p class="field-help">Diagnostics omit names, source addresses, credentials, and raw traffic. Repeated identical faults are recorded at most once a minute.</p></section><div id="device-diagnostics">${this._compatibilityView(status,false)}${this._incidentsView(status, device)}</div>`;
   }
@@ -1290,6 +1327,9 @@ class SolarInverterBridgePanel extends HTMLElement {
       unsupported_or_unconfirmed_identity: "The inverter's native signature is not admitted. Collect a compatibility report below; a connected collector alone does not select a register map.",
       permissions_changed: "Control settings changed while the request was waiting. Review the mode before trying again.",
       device_busy_or_unresolved: "A pending operation must be resolved first. Open Activity to check its result.",
+      inverter_rejected_modbus_1: "The inverter does not support this write function.",
+      inverter_rejected_modbus_2: "The inverter rejected this register address.",
+      inverter_rejected_modbus_3: "The inverter rejected the value or its combination with other settings.",
       collector_not_connected: "The collector is offline. Wait for it to reconnect before applying a change.",
       collector_reset_rejected: "The Wi-Fi module did not accept the restart command. No inverter setting was written.",
       collector_at_rejected: "The collector did not answer a module query. No configuration was written.",
@@ -1362,6 +1402,11 @@ class SolarInverterBridgePanel extends HTMLElement {
     }
     if (action.startsWith('endpoint-')) return this._endpointAction(action.slice(9), device);
     if (action.startsWith('incident-')) return this._incidentAction(action, value, device);
+    if (action === "clear-browser-drafts") {
+      this._drafts = {}; this._baselines = {}; this._results = {};
+      this._saveDrafts();
+      return this._render();
+    }
     if (action === "compatibility-open") {
       this._reportOpen=true;
       if(this._wizard) this._disclosures['setup-help']=true;
@@ -1439,6 +1484,8 @@ class SolarInverterBridgePanel extends HTMLElement {
         callback_host:this.querySelector('#callback-host').value.trim(),
         callback_port:Number(this.querySelector('#callback-port').value),
         udp_port:Number(this.querySelector('#callback-udp-port').value)};
+      const preference = this.querySelector('#preferred-transport')?.value;
+      if (config.method === 'auto' && preference && preference !== 'last') config.preferred_transport = preference;
       if (config.method === 'callback' && !config.collector_ip) { this._error='Enter the Wi-Fi collector IP address.';return this._render(); }
       if (config.method !== 'redirect' && config.collector_ip && !config.callback_host) { this._error='Enter a Home Assistant LAN IP in Callback network settings.';return this._render(); }
       const signature=JSON.stringify(config);
@@ -1450,7 +1497,7 @@ class SolarInverterBridgePanel extends HTMLElement {
       if (!this._saveDrafts()) return;
       return this._call({type:'solar_inverter_bridge/'+(action === 'save-connection' ? 'set_connection' : 'connect_collector'),...(action === 'save-connection' ? {device_id:device} : {}),request_id:this._drafts[scope+':connection_request'],...config},result=>{
         this._status.connection_requests=[...(this._status.connection_requests || []).filter(r=>r.request_id!==result.request_id),result];
-        if (action === 'save-connection') for (const key of ['method','collector_ip','callback_host','callback_port','udp_port']) this._clearDraft(scope,key);
+        if (action === 'save-connection') for (const key of ['method','preferred_transport','collector_ip','callback_host','callback_port','udp_port']) this._clearDraft(scope,key);
         if (action === 'save-connection' && this._connectionFlow?.device === device) this._connectionFlow.step=3;
       });
     }
@@ -1524,7 +1571,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     if (action === "journal") return this._downloadJournal();
     if (action === "download") {
       return this._call({type: "solar_inverter_bridge/diagnostics"}, diagnostic => {
-        diagnostic.frontend = {version: "0.28.0", view: this._tab};
+        diagnostic.frontend = {version: "0.31.0", view: this._tab};
         const url = URL.createObjectURL(new Blob([JSON.stringify(diagnostic, null, 2)], {type: "application/json"}));
         const link = document.createElement("a"); link.href = url; link.download = "solar-inverter-bridge-diagnostics.json"; link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);

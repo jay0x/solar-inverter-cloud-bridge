@@ -68,8 +68,9 @@ they do not configure a router or establish router hardware compatibility.
 Run these only when archive generation is permitted:
 
 ```bash
-python3 tools/exercise_binary_report.py --output /tmp/bridge-compatibility-example
-python3 tools/replay_compatibility.py /tmp/bridge-compatibility-example/synthetic-compatibility.zip
+output="${TMPDIR:-/tmp}/bridge-compatibility-example"
+python3 tools/exercise_binary_report.py --output "$output"
+python3 tools/replay_compatibility.py "$output/synthetic-compatibility.zip"
 python3 tools/build_release.py
 ```
 

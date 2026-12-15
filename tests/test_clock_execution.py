@@ -74,6 +74,8 @@ class BinaryClockPeer:
         self.reader = asyncio.StreamReader()
         self.closed = False
         self.ignore_write = False
+        self.write_exception = None
+        self.extra_write_exception = False
         self.requests = []
         self.writes = []
         self.registers = {address: 0 for address in required_addresses()}
@@ -100,12 +102,14 @@ class BinaryClockPeer:
             assert payload[6] == 2 * count and len(payload) == 9 + 2 * count
             words = struct.unpack(">" + "H" * count, payload[7:-2])
             self.writes.append((register, words))
-            if not self.ignore_write:
+            if not self.ignore_write and self.write_exception is None:
                 self.registers.update({register + i: word for i, word in enumerate(words)})
-            reply = payload[:6]
+            reply = bytes((self.slave, 0x90, self.write_exception)) if self.write_exception else payload[:6]
         else:
             raise AssertionError("Unexpected inner function")
         reply += crc16(reply).to_bytes(2, "little")
+        if payload[1] == 16 and self.write_exception and self.extra_write_exception:
+            reply += b"\x00"
         self.reader.feed_data(struct.pack(">HHHBB", tid, code, len(reply) + 2, address, function) + reply)
 
     async def drain(self):

@@ -38,7 +38,9 @@ def parse_endpoint(value):
 
 async def validate_destination(service, endpoint, local_addresses, *, restoring=False):
     host, port = parse_endpoint(endpoint)
-    if not restoring and (port in service.auxiliary_ports or not any(item.get("bound") and item.get("port") == port for item in service.listeners)):
+    if not restoring and (port in service.auxiliary_ports or not any(
+            item.get("bound") and item.get("port") == port and item.get("purpose") != "callback"
+            for item in service.listeners)):
         raise ValueError("collector_destination_not_listening")
     async with asyncio.timeout(5):
         replies = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET,
@@ -82,25 +84,13 @@ async def execute(service, device_id, action, *, operation_id=None, value=None, 
                   expected_transport=None, expected_listener_port=None, local_addresses=(), actor_name=None, actor_id=None):
     if action not in ("state", "read", "prepare", "prepare_restore", "write", "restore", "apply", "check", "accept_current"):
         raise ValueError("invalid_collector_action")
-    if service._queued.get(device_id, 0) >= 16 or len(service._commands) >= 64:
-        raise ValueError("command_queue_full")
-    task = asyncio.current_task()
-    service._commands.add(task)
-    service._queued[device_id] = service._queued.get(device_id, 0) + 1
-    lock = service._command_lock(device_id)
-    try:
-        async with asyncio.timeout(30):
-            await lock.acquire()
-        try:
+    async def run():
+        async with service._command_slot(device_id):
             return await _execute(service, device_id, action, operation_id=operation_id, value=value,
                                   expected_value=expected_value, expected_transport=expected_transport,
                                   expected_listener_port=expected_listener_port,
                                   local_addresses=local_addresses, actor_name=actor_name, actor_id=actor_id)
-        finally:
-            lock.release()
-    finally:
-        service._commands.discard(task)
-        service._queued[device_id] -= 1
+    return await service._owned(device_id, run)
 
 
 async def _execute(service, device_id, action, *, operation_id, value, expected_value,

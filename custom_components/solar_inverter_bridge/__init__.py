@@ -65,6 +65,9 @@ async def async_setup_entry(hass, entry):
     )
     try:
         from .core.artifact import artifact_metadata
+        service.configure_bounded_recovery(
+            entry.options.get("bounded_recovery_devices", []),
+            entry.options.get("bounded_recovery_keys", []))
         service.incidents.build = await hass.async_add_executor_job(artifact_metadata)
         service.callback.configure(entry.options.get("collector_connections", {}))
         service.restore_issues(await hass.async_add_executor_job(storage.recent_diagnostics))
@@ -79,7 +82,8 @@ async def async_setup_entry(hass, entry):
         await service.close()
         await hass.async_add_executor_job(storage.close)
         raise
-    entry.runtime_data = {"storage": storage, "service": service}
+    from .core.controller import Controller
+    entry.runtime_data = {"storage": storage, "service": service, "controller_v1": Controller(service)}
 
     def _publish():
         from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -91,7 +95,10 @@ async def async_setup_entry(hass, entry):
         from .core.identity import normalize_sources
         runtime = getattr(updated_entry, "runtime_data", None)
         if runtime is not None:
-            runtime["service"].sources = tuple(normalize_sources(updated_entry.options.get("allowed_sources", [])))
+            runtime["service"].configure_bounded_recovery(
+                updated_entry.options.get("bounded_recovery_devices", []),
+                updated_entry.options.get("bounded_recovery_keys", []))
+            runtime["service"].configure_sources(normalize_sources(updated_entry.options.get("allowed_sources", [])))
             runtime["service"].set_bootstrap_preference(updated_entry.options.get("bootstrap_preference", "auto"))
             runtime["service"].callback.configure(updated_entry.options.get("collector_connections", {}))
 
@@ -106,11 +113,10 @@ async def async_setup_entry(hass, entry):
         await hass.config_entries.async_forward_entry_setups(entry, [Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.TIME, Platform.SWITCH])
         await _register_panel(hass)
     except BaseException:
-        await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.TIME, Platform.SWITCH])
-        service.on_update = None
-        await service.close()
-        await hass.async_add_executor_job(storage.close)
-        entry.runtime_data = None
+        try:
+            await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.TIME, Platform.SWITCH])
+        finally:
+            await _close_runtime(hass, entry)
         raise
 
     async def stop(_event):
@@ -128,7 +134,7 @@ async def _register_panel(hass):
     from homeassistant.components import frontend
 
     panel_path = Path(__file__).parent / "frontend" / "panel.js"
-    module_url = "/solar_inverter_bridge/panel.js?v=0.28.0"
+    module_url = "/solar_inverter_bridge/panel.js?v=0.31.0"
     state = hass.data.setdefault(DOMAIN, {})
     if not state.get("static_registered"):
         await hass.http.async_register_static_paths([
@@ -158,22 +164,42 @@ async def _register_panel(hass):
 
 
 async def _close_runtime(hass, entry):
+    import asyncio
+    from .core.executor import settle
     runtime = entry.runtime_data
     if runtime is None:
         return
-    runtime["service"].on_update = None
-    await runtime["service"].close()
-    await hass.async_add_executor_job(runtime["storage"].close)
-    entry.runtime_data = None
+
+    async def shutdown():
+        runtime["service"].on_update = None
+        try:
+            await runtime["service"].close()
+        finally:
+            await hass.async_add_executor_job(runtime["storage"].close)
+            if entry.runtime_data is runtime:
+                entry.runtime_data = None
+
+    if "shutdown" not in runtime:
+        runtime["shutdown"] = asyncio.create_task(shutdown())
+    await settle(runtime["shutdown"])
 
 
 async def async_unload_entry(hass, entry):
-    """Stop listeners before platform unload. Closing twice is safe."""
+    """Block new work while unloading and restore admission if unload fails."""
     from homeassistant.const import Platform
     from homeassistant.components import frontend
 
-    if not await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.TIME, Platform.SWITCH]):
-        return False
+    service = entry.runtime_data["service"] if entry.runtime_data else None
+    if service:
+        service._unloading = True
+    unloaded = False
+    try:
+        unloaded = await hass.config_entries.async_unload_platforms(entry, [Platform.SENSOR, Platform.NUMBER, Platform.SELECT, Platform.TIME, Platform.SWITCH])
+        if not unloaded:
+            return False
+    finally:
+        if not unloaded and service:
+            service._unloading = False
     await _close_runtime(hass, entry)
     state = hass.data.get(DOMAIN, {})
     if state.pop("panel_url", None):

@@ -270,12 +270,19 @@ async def test_queue_timeout_api_is_explicit_but_existing_uuid_keeps_its_record(
                    "value": "sbu", "expected_value": "sub", "operation_id": str(uuid.uuid4())}
         await client.send_json_auto_id(request)
         response = await client.receive_json()
-        assert response["error"] == {"code": "command_queue_timeout", "message": "command_queue_timeout"}
-        assert await hass.async_add_executor_job(storage.operation, request["operation_id"]) is None
+        assert response["success"]
+        assert response["result"]["outcome"] == "not_sent"
+        assert response["result"]["write_attempts"] == 0
+        assert response["result"]["reason"] == "pre_admission_command_queue_timeout"
+        saved = await hass.async_add_executor_job(storage.operation, request["operation_id"])
+        assert saved["completed_at"]
+        assert not saved["unresolved"]
         # A duplicate caller timing out says nothing about an earlier admitted
         # request with that UUID. Return its ledger evidence instead of no-send.
+        request["operation_id"] = str(uuid.uuid4())
         await hass.async_add_executor_job(storage.accept_operation, identifier, request["operation_id"],
-                                         {"key": "primary_output_priority", "value": "sbu"})
+                                         {"key": "primary_output_priority", "value": "sbu",
+                                          "clock_sync": False, "expected_value": "sub"})
         await hass.async_add_executor_job(storage.claim_send, request["operation_id"])
         await client.send_json_auto_id(request)
         response = await client.receive_json()
@@ -284,6 +291,107 @@ async def test_queue_timeout_api_is_explicit_but_existing_uuid_keeps_its_record(
         assert response["result"]["unresolved"]
     finally:
         lock.release()
+
+
+async def test_operation_recovery_api_distinguishes_absence_from_storage_fault(
+        hass, entry, settings_controls, hass_ws_client, monkeypatch):
+    import uuid
+    from unittest.mock import Mock
+    from custom_components.solar_inverter_bridge.core.storage import StorageError
+    identifier, _, _ = settings_controls
+    client = await hass_ws_client(hass)
+    request = {"type": "solar_inverter_bridge/inspect_operation", "device_id": identifier,
+               "operation_id": str(uuid.uuid4()), "key": "primary_output_priority", "value": "sbu"}
+    await client.send_json_auto_id(request)
+    response = await client.receive_json()
+    assert response["success"] and response["result"]["journal"] == "absent"
+    assert not response["result"]["future_execution_excluded"]
+    recovery = {**request, "type": "solar_inverter_bridge/recover_operation",
+                "recovery_id": str(uuid.uuid4()), "replacement_intent_id": str(uuid.uuid4())}
+    await client.send_json_auto_id(recovery)
+    result = (await client.receive_json())["result"]
+    assert result["status"] == "unresolved" and result["write_attempts"] is None
+    await client.send_json_auto_id(recovery)
+    assert (await client.receive_json())["result"] == result
+    await client.send_json_auto_id({**recovery, "value": "suf"})
+    assert (await client.receive_json())["error"]["message"] == "recovery_id_conflict"
+    monkeypatch.setattr(entry.runtime_data["storage"], "inspect_intent",
+                        Mock(side_effect=StorageError("storage_unavailable")))
+    await client.send_json_auto_id(request)
+    response = await client.receive_json()
+    assert not response["success"] and response["error"]["message"] == "storage_unavailable"
+
+
+async def test_bounded_recovery_websocket_contract(hass, entry, hass_ws_client, monkeypatch):
+    service = entry.runtime_data["service"]
+    observe = AsyncMock(return_value={"contract_version": 2, "status": "observing"})
+    apply = AsyncMock(return_value={"outcome": "confirmed", "write_attempts": 1})
+    complete = AsyncMock(return_value={"status": "completed_under_risk", "future_execution_excluded": False})
+    monkeypatch.setattr(service, "observe_bounded_recovery", observe)
+    monkeypatch.setattr(service, "apply_bounded_recovery", apply)
+    monkeypatch.setattr(service, "complete_bounded_recovery", complete)
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({
+        "type": DOMAIN + "/observe_bounded_recovery", "device_id": "d", "operation_id": "old",
+        "key": "primary_output_priority", "value": "sbu", "recovery_id": "permit",
+        "replacement_intent_id": "intent"})
+    assert (await client.receive_json())["result"]["status"] == "observing"
+    observe.assert_awaited_once_with("d", "old", "primary_output_priority", "sbu", "permit", "intent")
+    await client.send_json_auto_id({
+        "type": DOMAIN + "/apply_bounded_recovery", "device_id": "d", "operation_id": "new",
+        "key": "primary_output_priority", "value": "suf", "expected_value": "sub",
+        "permit_id": "permit", "replacement_intent_id": "intent"})
+    assert (await client.receive_json())["result"]["write_attempts"] == 1
+    apply.assert_awaited_once_with("d", "permit", "intent", "primary_output_priority", "suf", "new", "sub")
+    request = {"type": DOMAIN + "/complete_bounded_recovery", "device_id": "d",
+               "permit_id": "permit", "operation_id": "new"}
+    await client.send_json_auto_id(request)
+    assert (await client.receive_json())["result"]["future_execution_excluded"] is False
+    complete.assert_awaited_once_with("d", "permit", "new")
+    complete.side_effect = ValueError("bounded_confirmation_required")
+    await client.send_json_auto_id(request)
+    assert (await client.receive_json())["error"]["code"] == "bounded_recovery_error"
+
+
+async def test_auto_resolution_keeps_native_values_and_restores_writes(
+        hass, entry, settings_controls, hass_admin_user, monkeypatch):
+    from custom_components.solar_inverter_bridge.core import exchange, session
+    identifier, holder, entities = settings_controls
+    service, storage = entry.runtime_data["service"], entry.runtime_data["storage"]
+    await hass.async_add_executor_job(storage.accept_operation, identifier, "auto-native",
+                                     {"key": "primary_output_priority", "value": "sbu"})
+    await hass.async_add_executor_job(storage.claim_send, "auto-native")
+    await hass.async_add_executor_job(lambda: storage.finish_operation(
+        "auto-native", state="reconciling", outcome="uncertain", unresolved=True, reason="send_uncertain"))
+    monkeypatch.setattr(service, "_configure_profile", AsyncMock())
+    from types import SimpleNamespace
+    monkeypatch.setattr(exchange, "read_identity", AsyncMock(return_value=(
+        SimpleNamespace(profile_id="modbus_protocol_4"), 4, 32771)))
+    read = AsyncMock(return_value=((1,), b"", b""))
+    monkeypatch.setattr(exchange, "read_words", read)
+    await service.reconcile(identifier)
+    service._notify()
+    await hass.async_block_till_done()
+    state = hass.states.get(entities["primary_output_priority"])
+    assert state.state == "sub"
+    assert state.attributes["operation_recovery"] == "checking"
+    assert state.attributes["blocked_reason"] == "device_busy_or_unresolved"
+    service._reconcile_samples["auto-native"]["stamp"] -= session.RECOVERY_SAMPLE_SECONDS + 1
+    await service.reconcile(identifier)
+    await hass.async_block_till_done()
+    state = hass.states.get(entities["primary_output_priority"])
+    assert state.state == "sub"
+    assert state.attributes["blocked_reason"] is None
+    record = await hass.async_add_executor_job(storage.operation, "auto-native")
+    assert record["outcome"] == "uncertain" and record["resolution"] == "auto_accepted_current_value"
+    assert not record["unresolved"] and record["write_attempts"] == 1
+    assert read.await_count == 2
+    apply = AsyncMock(return_value={"outcome": "confirmed", "unresolved": False})
+    monkeypatch.setattr(service, "apply", apply)
+    await hass.services.async_call("select", "select_option", {
+        "entity_id": entities["primary_output_priority"], "option": "suf"}, blocking=True,
+        context=Context(user_id=hass_admin_user.id))
+    apply.assert_awaited_once()
 
 
 async def test_frequency_entity_registration_expiry_and_fresh_sample_reset(
@@ -467,6 +575,14 @@ async def test_existing_connection_edit_preserves_enrollment_and_pause_one_secon
     assert entry.runtime_data["service"].callback.saved[identifier]==saved
     assert entry.runtime_data["service"].callback.identities["c"*64]==identifier
     assert await hass.async_add_executor_job(entry.runtime_data["storage"].device,identifier)==before
+    import uuid
+    await client.send_json_auto_id({**request,"request_id":str(uuid.uuid4()),"preferred_transport":"binary"})
+    assert not (await client.receive_json())["success"]
+    await client.send_json_auto_id({**request,"method":"auto","request_id":str(uuid.uuid4()),"preferred_transport":"binary"})
+    assert (await client.receive_json())["success"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data["service"].callback.saved[identifier]["preferred_transport"] == "binary"
     sender.assert_not_awaited()
 
 
@@ -725,6 +841,14 @@ async def test_actual_ha_state_expires_without_next_poll(hass, entry):
     assert state is not None and state.state == "1234"
     assert state.attributes["device_class"] == "power"
     assert state.attributes["state_class"] == "measurement"
+    original_report = state.last_reported
+    runtime["service"]._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.unit_pv_power").last_reported == original_report
+    runtime["service"].observations[device] = Observation(values, monotonic())
+    runtime["service"]._notify()
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.unit_pv_power").last_reported > original_report
     energy = hass.states.get("sensor.unit_pv_energy_total")
     assert energy.attributes["device_class"] == "energy"
     assert energy.attributes["state_class"] == "total_increasing"
@@ -759,18 +883,18 @@ async def test_real_service_context_authorization_and_read_only_result(hass, ent
 async def test_config_flow_validates_network_without_yaml(hass, loopback_listeners, monkeypatch):
     from homeassistant.components import network
     monkeypatch.setattr(network, "async_get_adapters", AsyncMock(return_value=[
-        {"enabled": True, "default": True, "ipv4": [{"address": "192.168.10.77", "network_prefix": 23}]},
+        {"enabled": True, "default": True, "ipv4": [{"address": "192.168.42.77", "network_prefix": 23}]},
     ]))
     assert await async_setup_component(hass, "http", {})
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
     assert result["type"] is FlowResultType.FORM
-    assert result["data_schema"]({})["allowed_sources"] == "192.168.10.0/23"
+    assert result["data_schema"]({})["allowed_sources"] == "192.168.42.0/23"
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"allowed_sources": "0.0.0.0/0"})
     assert result["errors"] == {"allowed_sources": "invalid_allowed_sources"}
     assert result["data_schema"]({})["allowed_sources"] == "0.0.0.0/0"
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"allowed_sources": "192.168.10.1"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"allowed_sources": "192.168.42.1"})
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["options"]["allowed_sources"] == ["192.168.10.1/32"]
+    assert result["options"]["allowed_sources"] == ["192.168.42.1/32"]
     await hass.async_block_till_done()
 
 
@@ -778,7 +902,7 @@ async def test_config_flow_does_not_guess_ambiguous_subnet_and_allows_clearing(h
     from homeassistant.components import network
     monkeypatch.setattr(network, "async_get_adapters", AsyncMock(return_value=[
         {"enabled": True, "ipv4": [{"address": "10.1.2.3", "network_prefix": 24}]},
-        {"enabled": True, "ipv4": [{"address": "192.168.10.77", "network_prefix": 24}]},
+        {"enabled": True, "ipv4": [{"address": "192.168.42.77", "network_prefix": 24}]},
     ]))
     assert await async_setup_component(hass, "http", {})
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
@@ -801,6 +925,38 @@ async def test_options_update_network_without_restarting_listeners(hass, entry):
     assert service.servers == servers
 
 
+async def test_bounded_options_explicit_scope_persistence_and_revocation(hass, entry):
+    storage, service = entry.runtime_data["storage"], entry.runtime_data["service"]
+    identifier = await hass.async_add_executor_job(storage.enroll, "scope-test", "Scope", "modbus_protocol_4")
+    with pytest.raises(ValueError, match="out_of_scope"):
+        service._bounded_scope(identifier, "primary_output_priority")
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    invalid = await hass.config_entries.options.async_configure(form["flow_id"], {
+        "bounded_recovery_devices": [identifier], "bounded_recovery_keys": []})
+    assert invalid["errors"] == {"base": "invalid_bounded_recovery"}
+    result = await hass.config_entries.options.async_configure(form["flow_id"], {
+        "bounded_recovery_devices": [identifier],
+        "bounded_recovery_keys": ["primary_output_priority"]})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert service._bounded_scope(identifier, "primary_output_priority") == {"primary_output_priority"}
+    with pytest.raises(ValueError, match="out_of_scope"):
+        service._bounded_scope(identifier, "primary_charging_priority")
+    with pytest.raises(ValueError, match="out_of_scope"):
+        service._bounded_scope("another-device", "primary_output_priority")
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    service = entry.runtime_data["service"]
+    assert service._bounded_scope(identifier, "primary_output_priority") == {"primary_output_priority"}
+    service._bounded_sessions["old-grant"] = object()
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    await hass.config_entries.options.async_configure(form["flow_id"], {
+        "bounded_recovery_devices": [], "bounded_recovery_keys": []})
+    await hass.async_block_till_done()
+    assert "old-grant" in service._bounded_invalidated
+    with pytest.raises(ValueError, match="out_of_scope"):
+        service._bounded_scope(identifier, "primary_output_priority")
+
+
 async def test_websocket_readonly_user_cannot_use_admin_commands(hass, entry, hass_ws_client, hass_read_only_access_token):
     client = await hass_ws_client(hass, access_token=hass_read_only_access_token)
     commands = [
@@ -810,6 +966,12 @@ async def test_websocket_readonly_user_cannot_use_admin_commands(hass, entry, ha
         {"type": DOMAIN + "/set_clock_sync", "device_id": "missing", "enabled": True},
         {"type": DOMAIN + "/apply", "device_id": "missing", "key": "primary_output_priority", "value": "sbu", "operation_id": "no-send"},
         {"type": DOMAIN + "/get_operation", "device_id": "missing", "operation_id": "no-send"},
+        {"type": DOMAIN + "/observe_bounded_recovery", "device_id": "missing", "operation_id": "old",
+         "key": "primary_output_priority", "value": "sbu", "recovery_id": "r", "replacement_intent_id": "i"},
+        {"type": DOMAIN + "/apply_bounded_recovery", "device_id": "missing", "operation_id": "new",
+         "key": "primary_output_priority", "value": "suf", "expected_value": "sub",
+         "permit_id": "r", "replacement_intent_id": "i"},
+        {"type": DOMAIN + "/complete_bounded_recovery", "device_id": "missing", "operation_id": "new", "permit_id": "r"},
         {"type": DOMAIN + "/accept_current_value", "device_id": "missing", "operation_id": "no-send", "expected_value": "sub"},
         {"type": DOMAIN + "/remove_device", "device_id": "missing"},
         {"type": DOMAIN + "/check_operation", "device_id": "missing", "operation_id": "no-send"},
@@ -871,14 +1033,14 @@ async def test_endpoint_return_address_is_server_owned_but_redacted_from_diagnos
 async def test_network_hints_are_read_only_and_do_not_guess_gateway(hass, entry, hass_ws_client, monkeypatch):
     from homeassistant.components import network
     monkeypatch.setattr(network, "async_get_adapters", AsyncMock(return_value=[
-        {"enabled": True, "default": True, "ipv4": [{"address": "192.168.10.77", "network_prefix": 23}]},
+        {"enabled": True, "default": True, "ipv4": [{"address": "192.168.42.77", "network_prefix": 23}]},
     ]))
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": DOMAIN + "/network_hints"})
     response = await client.receive_json()
     assert response["success"]
-    assert response["result"]["ha_ip"] == "192.168.10.77"
-    assert response["result"]["subnet"] == "192.168.10.0/23"
+    assert response["result"]["ha_ip"] == "192.168.42.77"
+    assert response["result"]["subnet"] == "192.168.42.0/23"
     assert response["result"]["router_ip"] == ""
     assert entry.runtime_data["service"].transmitted == 0
 
@@ -1133,6 +1295,29 @@ async def test_registry_name_overrides_the_enrollment_name(hass, entry, hass_ws_
     assert shown["suggested_name"] == "Suggested"
     assert (await hass.async_add_executor_job(storage.device, device_id))["name"] == "Suggested"
     assert "control_mode" not in entry.options
+
+
+async def test_cancel_during_backup_entry_releases_late_freeze(hass, entry, monkeypatch):
+    import threading
+    from custom_components.solar_inverter_bridge.backup import async_pre_backup
+    db = entry.runtime_data["storage"]
+    original = db.begin_backup
+    entered, release = asyncio.Event(), threading.Event()
+    def delayed():
+        original()
+        hass.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+    monkeypatch.setattr(db, "begin_backup", delayed)
+    task = asyncio.create_task(async_pre_backup(hass))
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not db.backup_active
+    assert await hass.async_add_executor_job(db.list_devices) == []
 
 
 async def test_backup_platform_freezes_and_releases_the_loaded_database(hass, entry, caplog):

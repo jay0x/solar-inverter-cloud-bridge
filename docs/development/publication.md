@@ -5,11 +5,10 @@
 - Product: **Solar Inverter Cloud Bridge**.
 - Maintainer: **jay0x**; repository: [jay0x/solar-inverter-cloud-bridge](https://github.com/jay0x/solar-inverter-cloud-bridge).
 - Integration domain and component directory: `solar_inverter_bridge`.
-- Release: **1.0.0**, panel **0.24.0**, ledger schema **4**, incident schema **1**.
-- Current source candidate: **1.0.1**, panel **0.28.0**; schemas unchanged.
+- Release: **1.3.1**, panel **0.31.0**, ledger schema **5**, incident schema **1**.
 - Tested minimum Home Assistant version: **2026.10.4**; tested HACS version: **2.0.5**.
 
-The public repository is included in the default HACS catalog. Version 1.0.0 is
+The public repository is included in the default HACS catalog. Version 1.3.1 is
 a normal release, not a pre-release. Current
 checks and installation evidence are in [verification](../verification/README.md).
 Home Assistant Marketplace uses the same `hacs/default` catalog and `hacs.json`;
@@ -18,8 +17,7 @@ in [hacs/default #13972](https://github.com/hacs/default/pull/13972) on November
 Installation documentation leads with store search; custom-repository instructions
 are a fallback while a local catalog is refreshing.
 
-A commit pushed to `main` does not publish a release. The source candidate's newer
-features are not part of v1.0.0. Keep the published release and source versions distinct;
+A commit pushed to `main` does not publish a release. Keep the published release and source versions distinct;
 create a new tag and GitHub Release only when release publication is explicitly requested.
 
 ## Repository contents and installation

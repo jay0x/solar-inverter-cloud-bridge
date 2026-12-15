@@ -242,6 +242,8 @@ class BinarySessionTests(unittest.IsolatedAsyncioTestCase):
                                 words=struct.unpack('>'+str(count)+'H',payload[7:-2])
                                 regs.update({register+i:word for i,word in enumerate(words)})
                                 reply=payload[:6]+crc16(payload[:6]).to_bytes(2,"little")
+                                if fault == "short_ack":
+                                    reply = reply[:3]
                             else:
                                 reply = response_frame(tuple(regs.get(register + i, 0) for i in range(count)), slave)
                             if fault == "crc":
@@ -270,6 +272,27 @@ class BinarySessionTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(run())
         self.clients.append(task)
         return task
+
+    async def test_short_ack_records_evidence_without_replaying(self):
+        self.collector(fault="short_ack")
+        await wait_until(lambda: len(self.service.candidates) == 1)
+        key = next(iter(self.service.candidates))
+        await self.service.verify(key)
+        did = await self.service.enroll(key, "Synthetic")
+        await self.service.poll_once(did)
+        op = str(uuid.uuid4())
+        with self.assertRaisesRegex(ValueError, "invalid_binary_write_ack"):
+            await self.service.apply(did, "primary_output_priority", "sbu", op)
+        record = self.storage.operation(op)
+        self.assertEqual((record["outcome"], record["write_attempts"]), ("uncertain", 1))
+        writes = [p for f, p in self.seen if f == 4 and p[1] == 16]
+        self.assertEqual(len(writes), 1)
+        issue = self.storage.recent_diagnostics()[-1]
+        self.assertEqual(issue["payload_hex"], writes[0][:3].hex())
+        self.assertEqual((issue["ack_length"], issue["ack_expected_length"]), (3, 8))
+        event, = [e for e in self.service.links.rows[did] if e["event"] == "binary_ack_invalid"]
+        self.assertEqual(event["tid"], issue["ack_tid"])
+        self.assertNotIn("payload_hex", event)
 
     async def test_mixed_admission_monitoring_and_backend_capabilities(self):
         self.collector()
@@ -634,7 +657,7 @@ class CompatibilityTests(unittest.TestCase):
                 db.execute("PRAGMA user_version=1")
             store = Storage(path)
             try:
-                self.assertEqual(store.storage_summary()["schema"], 4)
+                self.assertEqual(store.storage_summary()["schema"], 5)
                 self.assertEqual(store.device(identifier), baseline)
                 self.assertEqual(len(store.unresolved(identifier)), 1)
                 route = {"transport": "binary", "outer_code": 1, "outer_address": 255, "inner_slave": 5}

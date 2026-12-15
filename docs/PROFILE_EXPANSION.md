@@ -142,7 +142,8 @@ use this same explicit review flow and preserve shared entity IDs.
 
 All commands use administrator checks, current-session identity/settings preflight,
 baseline validation, policy revision, durable intent/send claim, exact ACK and independent
-readback. Uncertain outcomes remain unresolved; repeated operation IDs return the saved
+readback. Uncertain outcomes enter read-only reconciliation, including automatic
+acceptance of consistently observed actual settings; repeated operation IDs return the saved
 result without resending. Undocumented manufacturer bounds do not make a known R/W
 field read-only, but exact wire limits, steps and documented dependencies still apply.
 

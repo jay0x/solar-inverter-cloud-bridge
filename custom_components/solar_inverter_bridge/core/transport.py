@@ -70,6 +70,12 @@ class WireReader:
             data.extend(chunk)
 
     async def send(self, data):
+        # A queued raw turnaround or binary writer can outlive a controller's
+        # decision. Only its own task, never a peer heartbeat, consumes this gate.
+        gate = getattr(self, "write_gate", None)
+        if gate and gate[0] is asyncio.current_task():
+            self.write_gate = None
+            gate[1]()
         self.emit("wire", direction="tx", data=data, origin=self.origin)
         self.writer.write(data)
         await self.writer.drain()

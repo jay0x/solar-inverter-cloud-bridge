@@ -11,6 +11,23 @@ class FrameError(ValueError):
         self.exception_code = exception_code
 
 
+class WriteRejected(FrameError):
+    """A complete, validated negative reply to the write itself."""
+
+
+def parse_command_ack(data, address, count, slave=1, function=16, value=None):
+    """Separate definitive write rejection from damaged/ambiguous replies."""
+    try:
+        return parse_write_ack(data, address, count, slave, function, value)
+    except FrameError as error:
+        if error.reason == "modbus_exception":
+            if len(data) != 5:
+                raise FrameError("extra_write_exception_bytes") from error
+            if error.exception_code in (1, 2, 3):
+                raise WriteRejected(error.reason, error.exception_code) from error
+        raise
+
+
 def crc16(data: bytes) -> int:
     value = 0xFFFF
     for byte in data:

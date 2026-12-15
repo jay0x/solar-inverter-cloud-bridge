@@ -105,6 +105,13 @@ class RecoveryExecutionTests(unittest.IsolatedAsyncioTestCase):
     collector = operations.OperationTests.collector
     reconnect = operations.OperationTests.reconnect
 
+    def assert_unsent(self, operation_id):
+        record = self.storage.operation(operation_id)
+        self.assertEqual(record["outcome"], "not_sent")
+        self.assertEqual(record["write_attempts"], 0)
+        self.assertFalse(record["unresolved"])
+        self.assertIsNotNone(record["completed_at"])
+
     async def test_pre_send_refusals_publish_baseline_and_keep_controls(self):
         await self.service.poll_once(self.device_id)
         self.registers[601] = 3
@@ -123,7 +130,7 @@ class RecoveryExecutionTests(unittest.IsolatedAsyncioTestCase):
                                      "clock-not-needed", clock_sync=True)
         self.assertTrue(self.service.settings_freshness(self.storage.device(self.device_id))["available"])
         self.assertEqual(self.writes, [])
-        self.assertIsNone(self.storage.operation("conflict"))
+        self.assert_unsent("conflict")
         self.assertIsNone(self.storage.operation("clock-not-needed"))
 
     async def test_confirmed_write_keeps_other_controls_and_postwrite_recovery(self):
@@ -157,7 +164,7 @@ class RecoveryExecutionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(CommandQueueTimeout, "command_queue_timeout"):
                 await self.service.apply(self.device_id, "primary_output_priority", "sub", "queued")
         self.assertFalse(owner.done())
-        self.assertIsNone(self.storage.operation("queued"))
+        self.assert_unsent("queued")
         self.assertEqual(len(self.writes), 1)
         self.release_ack.set()
         self.assertEqual((await owner)["outcome"], "confirmed")
@@ -212,24 +219,24 @@ class RecoveryExecutionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "baseline_conflict"):
             await task
         self.assertEqual(self.writes, [])
-        self.assertIsNone(self.storage.operation("conflict"))
+        self.assert_unsent("conflict")
 
     async def test_timeout_cancel_and_pause_while_waiting_send_nothing(self):
         task = await self.begin_wait("expired")
         self.service._control_recovery[self.device_id] = monotonic() - 31
         with self.assertRaisesRegex(ConnectionError, "collector_recovery_expired"):
             await task
-        self.assertIsNone(self.storage.operation("expired"))
+        self.assert_unsent("expired")
         await self.reconnect()
         task = await self.begin_wait("cancelled")
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        self.assertIsNone(self.storage.operation("cancelled"))
+        self.assert_unsent("cancelled")
         await self.reconnect()
         task = await self.begin_wait("paused")
         await asyncio.to_thread(self.storage.set_collection, self.device_id, False, 1)
         with self.assertRaisesRegex(ValueError, "device_disabled"):
             await task
-        self.assertIsNone(self.storage.operation("paused"))
+        self.assert_unsent("paused")
         self.assertEqual(self.writes, [])

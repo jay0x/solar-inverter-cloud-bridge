@@ -4,7 +4,7 @@ import asyncio
 from contextlib import contextmanager
 from time import monotonic
 
-from .framing import FrameError, parse_read, parse_write_ack, read_request, write_request
+from .framing import FrameError, WriteRejected, parse_read, parse_command_ack, read_request, write_request
 from .observations import Observation
 from .profiles import auto_profile
 from .telemetry import decode, required_addresses
@@ -127,9 +127,22 @@ async def write_words(reader, writer, address, words, slave=1, timeout=5):
         request = write_request(address,words,reader.slave,function)
         async with asyncio.timeout(timeout):
             data = await reader.request(4,request,timeout=timeout)
-            size = parse_write_ack(data,address,len(words),reader.slave,function,words[0])
-            if size is None or size != len(data):
-                raise ValueError("invalid_binary_write_ack")
+            try:
+                size = parse_command_ack(data,address,len(words),reader.slave,function,words[0])
+                if size is None or size != len(data):
+                    raise ValueError("invalid_binary_write_ack")
+            except WriteRejected:
+                raise
+            except ValueError as error:
+                error.register_address = address
+                error.register_count = len(words)
+                error.function = function
+                error.ack_tid = getattr(reader, "_tid", None)
+                error.ack_length = len(data)
+                error.ack_expected_length = 5 if data[1:2] == bytes([function | 128]) else 8
+                # Private diagnostic prefix only; never export raw ACKs in HA diagnostics.
+                error.payload_hex = data[:24].hex()
+                raise
         return b"",request
     slave = getattr(reader,"slave",slave)
     words = tuple(words)
@@ -143,7 +156,7 @@ async def write_words(reader, writer, address, words, slave=1, timeout=5):
                 await writer.drain()
             buffer = b""
             while True:
-                consumed = parse_write_ack(buffer, address, len(words), slave, function, words[0])
+                consumed = parse_command_ack(buffer, address, len(words), slave, function, words[0])
                 if consumed is not None:
                     if hasattr(reader, "unread"):
                         reader.unread(buffer[consumed:])

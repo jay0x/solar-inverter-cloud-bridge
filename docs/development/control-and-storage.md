@@ -39,17 +39,58 @@ in-memory request -> durable accepted intent -> durable send claim
 - A possible send followed by timeout/disconnect/cancellation remains unresolved.
   A late ACK cannot answer another transaction. New writes on that device are blocked.
 - Reconciliation reads current values, retains the original outcome and records
-  its resolution separately. An administrator may explicitly keep a fresh different
-  value without sending a replacement write.
+  its resolution separately. Matching requested values resolve as `readback_matched`.
+  Two consistent fresh observations at least five seconds apart on the same verified
+  session automatically resolve a different actual value as `auto_accepted_current_value`.
+  This accepts the observed state; it does not claim that the request succeeded or
+  that nothing was sent. An administrator may also explicitly keep a fresh value.
 - Reconnect/restart never replays accepted work. Unsent work becomes `not_sent`;
   possible-send work remains unresolved. No backup restores physical inverter state.
 - Readback confirms the reported parameter, not a physical transfer, charging effect,
   sound, relay movement or other hardware outcome.
-- Requests are serialized per device, without coalescing repeated keys. Waiting for
-  the command lock is limited to 30 seconds; execution after acquiring it has its
-  normal transaction deadlines. Queue expiry returns `command_queue_timeout` before
+- Ordinary setting requests reserve their turn before waiting for SQLite. The
+  30-second queue budget includes the initial policy lookup. A separate 60-second
+  default decision deadline limits the start of a write, not the reply/readback.
+  Queue expiry returns `command_queue_timeout` before
   this caller enters execution. If its UUID already has a durable record, the API
   returns that record instead; expiry never reclassifies another caller's send.
+
+Ordinary setting requests retain a terminal `not_sent`, `write_attempts: 0`
+receipt when this executor observes a transport/validation refusal or cancellation
+before durable admission. This includes failed preflight reads, stale baselines,
+queue exhaustion and queue expiry. The runtime still raises the original exception;
+the WebSocket adapter returns the saved operation through its existing error
+reconciliation path. A journal lookup provides the durable receipt and repeating that UUID never
+sends it. A recalculated request needs a new UUID.
+
+This evidence is recorded at the execution boundary, not inferred from an absent
+UUID. An existing record is never rewritten by this path, and a queued duplicate
+cannot classify another live executor of the same UUID. Storage failures and the
+admission/send boundary retain conservative handling. Historical unknown records
+and fences remain unchanged. Automatic clock maintenance and the separately
+versioned bounded-permit preflight path retain their existing behavior.
+
+A live executor that proves cancellation after claim but before transmission
+finishes the operation atomically as `not_sent`, zero attempts, preserving
+`send_claimed_at`. A crash with merely a durable claim remains uncertain.
+The worker can withdraw an expired queued job only before execution. Once
+started, its caller waits for actual commit or rollback. Backup hooks await
+late acquisition and release on cancellation. Poll and expiry schedulers have
+separate health records and restart after transient errors.
+
+### Trusted in-process controller interface
+
+Resolve `entry.runtime_data["controller_v1"]` again after reload. `snapshot(device_id)`
+returns cached native samples with `runtime_id`, `connection_generation`, `sequence`,
+`observed_at`, `age_seconds`, per-field values and separate `parameters` freshness.
+`admission_ready` is a preliminary check, never authority to bypass preflight.
+Use `operation(device_id, operation_id)` to look up evidence. `apply(device_id,
+key, value, operation_id, expected_value=..., deadline=..., guard=..., actor_name=...)`
+requires an explicit baseline, an absolute `time.monotonic()` deadline and a
+synchronous side-effect-free guard. It is restricted to the ten absolute setting
+keys listed in [bounded recovery](bounded-recovery.md). This is a trusted internal
+API, not a way to authorize a manual HA action. `recovery(method, device_id, ...)`
+dispatches only the supported inspection, reconciliation and recovery methods.
 
 Source-defined FC06/FC16 and PI30, PI30 MAX, PI18 and G-ASCII writes use these same boundaries.
 There is no arbitrary register/ASCII command API. See the
@@ -59,7 +100,9 @@ Masked writes durably retain the full read-modify-write word, including unrelate
 bits. PI18 paired-voltage commands retain the exact command and both expected
 readbacks; the nominal battery voltage is also checked when observed. Reconciliation
 uses that saved plan rather than rebuilding a command from new settings. A target
-match with a companion mismatch remains unresolved. ACK alone is never success.
+match with a companion mismatch is not confirmation. Automatic acceptance of actual
+values requires consistent observations of the relevant companion registers too;
+the original mismatch outcome remains in the ledger. ACK alone is never success.
 Device-queried current choices and documented voltage choices are checked after
 fresh preflight; UI and native attributes show engineering units, not raw words.
 
@@ -119,8 +162,36 @@ for up to 30 seconds while the next complete read refreshes the group. This is
 `refreshing`, distinct from `recovering`. The target's independent readback updates
 only that field; it does not refresh other fields or the group timestamp. Native
 entities keep their observed values while a command is actively executing and expose
-`command_active`; a second native admission is still blocked. An unresolved result
-after execution immediately restores the normal unresolved-operation barrier.
+`command_active`; a second native admission is still blocked. During automatic
+read-only recovery, observed native values and panel drafts remain visible.
+`operation_recovery` is `checking` or `waiting_for_readback`; Apply is blocked only
+until the operation is resolved. Ordinary read-only recovery never submits a
+replacement write. The separately configured [bounded recovery extension](bounded-recovery.md)
+can authorize one new externally planned command under explicitly accepted residual risk.
+
+### Write rejection and automatic acceptance
+
+A complete Modbus exception reply to the write itself, with validated slave,
+function, CRC and framing, finishes as `rejected` for exception codes 1, 2 and 3.
+Malformed replies, other exception codes and errors in the subsequent readback
+remain uncertain. A readback exception must never reclassify an acknowledged write
+as rejected. Duplicate operation IDs always return the durable record.
+
+An uncertain/mismatching setting starts one read-only recovery worker per device.
+It uses the same command and stream locks, attempts reads every five seconds,
+and limits each active round to 60 seconds, independently of the telemetry pause.
+Without valid readings it waits for normal polling/reconnection to resume recovery;
+elapsed time alone never clears a barrier. Restarted unresolved settings resume
+this process without replaying writes. New sessions, changed policy/profile,
+invalid readings or changing values require a new observation pair. Running clocks
+are compared with elapsed time; masked words and paired settings retain their
+full-word/companion checks.
+
+When automatically accepting actual state, the journal retains the requested value,
+original outcome, observed value/time and separate resolution. The panel clearly
+reports the unapplied/unconfirmed request and keeps its draft without resubmitting it.
+Collector endpoint changes are excluded: their separate persistence/Apply protocol
+still uses its explicit resolution mechanism.
 
 `control_availability` and per-field `parameter_availability` describe this
 presentation/admission grace (`available`, `recovering`, `refreshing`, `remaining_seconds`,
@@ -142,7 +213,7 @@ instead of progressing to ten/thirty seconds. The failure counter is retained an
 normal backoff resumes when the window expires. A timeout already closes its TCP
 session immediately; recovery does not reset the collector or interrupt a write.
 
-Automatic connection selection remembers the transport and listener of the last
+Default Automatic connection selection remembers the transport and listener of the last
 successful full settings read. After losing that owner, a different path remains
 passive for up to **20 seconds**, while the previous path may reconnect immediately.
 Failed reconnects do not renew that deadline. After it expires an alternate path
@@ -151,6 +222,17 @@ A late return of the old path never preempts a connected owner. Explicit connect
 changes clear this preference; explicit callback/redirect policies still take priority.
 Startup without a successful reading has no preferred-path delay. While waiting
 for a redirected path, automatic callback bootstrap is also deferred.
+
+Automatic `preferred_transport` defaults to `last` (omitted in stored options).
+An explicit `binary` or `at` channel can claim a vacant slot immediately.
+With a working fallback, `prefer()` is limited to native `modbus_protocol_4`
+without a profile acceptance. It requires a full settings read, a 30-second
+minimum hold and an idle command slot. Both streams are locked during read-only
+qualification. The service rechecks enrollment revision, owner, queue, unresolved
+operations and connection policy before switching. It invalidates observations
+and settings-session evidence. Qualification attempts have a 120-second cooldown.
+The disconnected UDP backoff (10/30/60/120 seconds) is independent of the
+120-second limit for probing alongside a working fallback.
 
 Protocol 4 clock setters are implemented for `modbus_protocol_4` and accepted
 `smg_4` on AT and binary. Clock readback permits three seconds of error after accounting
@@ -163,7 +245,7 @@ Current software bounds: 16 saved devices, 100,000 retained operation IDs, 16 qu
 active command callers per device, 64 overall and a 64-job database queue. UUIDs are
 not automatically purged to bypass deduplication. Journal export is paginated.
 
-The ledger uses schema 4. It stores qualified routes, definition-bound profile
+The ledger uses schema 5. It stores qualified routes, definition-bound profile
 acceptance and the full-control policy (`control_mode: full`). There is no public
 mode-setting action or WebSocket command. Updates must preserve enrollment IDs,
 maintenance preferences and unresolved operations. Database downgrades require a

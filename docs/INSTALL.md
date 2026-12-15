@@ -1,8 +1,6 @@
 # Install and operate Solar Inverter Cloud Bridge
 
-This guide describes source candidate **1.0.1**, with panel **0.28.0**. The latest
-published stable release is **1.0.0**; the guided connection editor and current
-layout described here are source-candidate features. Check the installed version
+This guide describes **1.3.1**, with panel **0.31.0**. Check the installed version
 and tagged release notes before using newly documented features. The integration runs
 inside Home Assistant Core. It does not require a Supervisor app, MQTT, or a separate
 frontend plugin. The current target is Home Assistant Core 2026.10.4.
@@ -76,15 +74,17 @@ and the observed TCP source must match the collector IP. Address-translating NAT
 callback paths are not qualified by this implementation. Use redirected connection
 setup for those paths.
 
-A request has a 120-second connection window. Repeating a retained attempt ID does
+A setup request has a 120-second connection window. Repeating a retained attempt ID does
 not resend; a visible Retry connection action creates a new attempt. Attempt IDs
 are bounded runtime state, unlike the durable IDs used for inverter writes.
 Manual IDs are retained for ten minutes after creation or the first successful
-admission. Later reconnects do not renew that retention window. Automatic reconnects
-replace the same device's completed attempt rather than filling the shared table;
-active waiting requests are not evicted.
-Saved callback devices retry only while collection is enabled and disconnected,
-at most once per 120 seconds. A full-identity mismatch blocks automatic attempts for
+admission. Later reconnects do not renew that retention window. For an enrolled
+device with collection enabled, Bridge can replace its own pending callback on the
+same route. When disconnected, it requests a callback as soon as eligible and
+retries after 10, 30, 60 and then 120 seconds between attempts. A successful full
+settings read over callback resets the backoff. These requests only ask the
+collector to connect; they never repeat inverter commands.
+A full-identity mismatch blocks automatic attempts for
 that runtime. Review the collector identity rather than accepting a different device.
 The connection preference is saved with the HA config entry after enrollment.
 
@@ -102,8 +102,8 @@ unresolved operation must be resolved first. The selected channel becomes the so
 inverter I/O owner; other connected channels can remain heartbeat-only. Local callback
 selects the configured source IP and TCP port and checks the same full collector
 identity. Redirected mode selects a non-callback channel and still requires DNS/router
-routing to this HA. Automatic retains a usable owner and requests callback only when
-disconnected and an IP is provided. A saved preference or sent UDP request is not
+routing to this HA. By default, Automatic retains a usable owner and requests callback
+when disconnected and an IP is provided. A saved preference or sent UDP request is not
 proof of a working connection; check the active port and fresh readings.
 The collector IP is retained when switching to a redirected connection and is not
 used for callback until Local connection or Automatic with that IP is selected again.
@@ -113,6 +113,22 @@ profiles do not currently implement a clock setter. Restart Wi-Fi module uses an
 command. A binary reset command is not implemented; this is not proof that the
 hardware cannot reset. The connection step and Configuration page explain the
 limitations and offer compatibility report collection.
+
+For **Automatic → Address → Preferred transport in Automatic**, the default is
+**Keep the working connection**. **Prefer Binary** can request a callback with a
+saved collector IP while AT is still working, at most once every two minutes.
+**Prefer AT** waits for an incoming AT connection. For the native Protocol 4
+profile, after at least 30 seconds on the fallback and a successful settings
+read, Bridge can verify the alternative between polls. It checks the collector,
+profile and model before switching, skips busy or unresolved commands, and
+requires fresh readings on the new channel. Other profiles do not switch a
+working owner automatically. Local callback selects a path, not a forced dialect.
+
+Open **Activity → Connection health → Connection history** to see the last 12
+events. Download diagnostics for up to 256 per inverter, including callback
+requests, owner changes, last binary transaction ID (TID) and recovery time to
+fresh settings. `planned_tid_rotation` retires a session before an ID can be
+reused. A timeout describes the missing reply, not the physical cause.
 
 With **Collect readings** unchecked, saving only stores the connection preference
 and does not send a callback. Enable collection to resume polling and automatic
@@ -191,6 +207,10 @@ starts after a completed telemetry cycle. A 10-second cycle with a 1-second paus
 starts the next cycle about 11 seconds later, with possible scheduler delay. Polls
 for one inverter never overlap and missed starts do not accumulate in a queue.
 Existing saved values are retained; the API/storage key remains `poll_interval`.
+Choose a cadence that also meets the sampling needs of any frequency-based
+automation. A long pause or delayed readings can leave frequency stability
+unavailable. The scheduler retries transient storage failures with bounded
+backoff. Diagnostics show scheduler health separately from listener status.
 
 Settings refresh
 on the first poll of each connection, then at least 30 seconds apart (or the telemetry
@@ -211,7 +231,7 @@ for maintenance or when another controller is responsible for polling.
 Solar Inverter Cloud Bridge is included in the default HACS catalog.
 
 1. Open HACS and search for **Solar Inverter Cloud Bridge**.
-2. Select the normal release **v1.0.0** (beta versions are not required), download
+2. Select the normal release **v1.3.1** (beta versions are not required), download
    **Solar Inverter Cloud Bridge**, and restart Home Assistant.
 3. Add the integration and configure the collector as described above.
 
@@ -222,8 +242,6 @@ fallback: add `https://github.com/jay0x/solar-inverter-cloud-bridge` with catego
 Home Assistant 2026.11 Marketplace uses the same catalog. New entries may take time
 to appear until its local catalog refreshes. HACS 2.0.5 on HA 2026.10.4 was checked;
 the exact v1.0.0 release commit was also installed through Marketplace on HA 2026.11.2.
-For unreleased source features, use the reviewed source installation described above;
-the normal release remains v1.0.0 until another release is published.
 
 HACS installs the component directory from the repository; a custom release ZIP
 is not required.
@@ -273,10 +291,25 @@ supported commands, accepted profile evidence and unresolved-operation checks st
 
 Changing a parameter creates a durable operation ID and waits for native readback.
 If the observed baseline changed while you edited, the draft is kept and the request
-is rejected. After an uncertain response, use **Check result**. The page never
-automatically replays a write after reload. An explicit retry uses the same ID.
-If a different value is confirmed by a fresh read, **Keep current value** can close
-the request without resending it. The original outcome remains in the journal.
+is rejected. A validated Modbus write refusal (codes 1, 2 or 3) finishes as rejected
+and unlocks control instead of becoming an indefinitely pending request.
+
+After an uncertain response or mismatching readback, Bridge automatically checks
+the actual setting by reading it. A match resolves the requested target. Otherwise,
+**two consistent readings at least five seconds apart** automatically keep the actual
+value and unlock control. The journal preserves the original failure and requested
+value, alongside `auto_accepted_current_value` and the observed value. This does
+not report the requested change as successful.
+
+Read-only recovery runs every five seconds for up to one minute, independently of
+the telemetry polling pause. If valid readings are still unavailable, recovery waits
+and resumes when normal reads return. A restart also resumes read-only recovery.
+Observed values and editable drafts remain visible; Apply becomes available when
+recovery resolves the operation. **Check result** requests an additional read-only
+check, and **Keep current value** remains available for explicit acceptance.
+The page never automatically replays a write after reload or recovery. A repeated
+operation ID only retrieves its saved result. Collector address/Apply operations
+retain their separate explicit resolution workflow.
 
 Clock sync is off by default, requires its own enable switch, and uses HA's local time zone.
 It corrects any difference of **one minute or more**, including differences of several hours.
@@ -437,18 +470,37 @@ Equivalent admin WebSocket commands are under `solar_inverter_bridge/`:
 `get_operation` reads the journal; `check_operation` can perform read-only native
 reconciliation for an uncertain result.
 
+## Optional bounded recovery for external controllers
+
+Bounded recovery is disabled by default. In **Settings > Devices & services >
+Solar Inverter Cloud Bridge > Configure**, select the enrolled Bridge device IDs
+and supported settings to authorize. Each selected setting applies to every selected
+device. Clear both selections to disable the feature.
+
+This explicitly accepts a residual risk: a previously uncertain command could still
+execute late. After at least 60 seconds of native observation, a cooperating external
+controller can obtain permission for one new command, valid for 60 seconds. The
+controller must recalculate its goal; Bridge never automatically resends the old command.
+An independent additional read is required to complete the recovery. The old history
+remains unknown where it was unknown; elapsed time does not prove cancellation.
+
+Changing the selection invalidates unused grants and observation windows. It does
+not erase the journal, lift existing fences or cancel an already sent command.
+Read-only completion of a previously confirmed replacement remains available.
+Normal manual controls do not require this option and do not bypass unresolved barriers.
+
 ## Data, backup, and update
 
 Saved enrollment, maintenance preferences, and operations live in
 `solar_inverter_bridge/bridge.sqlite3` under the HA config directory. That file is
-the only authority for command policy and the operation journal. Sensor history
+the authority for durable command state and the operation journal. Sensor history
 belongs to Recorder. Display names and areas belong to Home Assistant's device
 registry; renaming a device there does not require editing the bridge database.
 The config entry stores allowed collector sources, an optional bootstrap preference,
-and per-device connection preferences. Do not edit HA's `.storage`
+per-device connection preferences, and the explicit bounded-recovery scope. Do not edit HA's `.storage`
 files. A database that fails `quick_check` is not opened.
 
-The ledger uses schema 4. Profile acceptance binds the device to the map/control
+The ledger uses schema 5. Profile acceptance binds the device to the map/control
 definitions, observed signature, transport and route. Changed evidence requires
 a new read check and explicit acceptance. Policy changes increment a revision;
 they never replay commands. Keep a consistent backup before an update. Software
@@ -469,7 +521,17 @@ The current software limits are 16 saved devices, 100,000 retained operation IDs
 16 waiting/active command callers per device, 64 overall, and a 64-job DB queue.
 UUIDs are not automatically deleted: reaching capacity refuses new writes but keeps
 existing results. An administrator can download the journal in pages. That export
-does not purge IDs. Identical faults are persisted at most once a minute.
+does not purge IDs. The panel warns at 80% of capacity. Identical faults are
+persisted at most once a minute.
+
+Removing an allowed source also disconnects its existing collector channels.
+Limit sources to the intended collectors on a trusted network. Already transmitted
+commands cannot be recalled. Preserve the journal and reconcile their results.
+Local incident samples can contain original traffic even when a downloaded report
+omits it. Disabling collection does not delete retained incidents. Browser storage
+keeps drafts and pending requests, which may contain local addresses. Use **Clear
+saved drafts** in Activity to remove drafts on this browser; pending requests are
+retained for reconciliation. Completed results are read from the server journal.
 
 ## Updating an existing installation
 
@@ -619,12 +681,18 @@ as **Refreshing settings**, not as a connection loss. A preflight refusal, inclu
 a changed baseline, keeps its successfully read observations. Strict freshness is
 still separate from display availability.
 Concurrent requests execute individually in queue order; repeated values are not
-coalesced. Waiting for the executor is limited to 30 seconds. A queue timeout is
-reported explicitly and preserves the panel draft; it does not automatically retry.
+coalesced. Waiting for the executor, including the initial policy lookup, is
+limited to 30 seconds. Ordinary requests have a separate 60-second limit to
+start sending. Neither limit shortens a transaction after it starts. For ordinary setting
+requests, a queue timeout, preflight read failure or changed baseline can produce
+a durable **not sent** result with zero write attempts. The panel retains the draft;
+an external controller can read this receipt and recalculate its goal. The same
+operation ID never retries the request. An active duplicate, storage failure or
+possibly sent command is not reclassified merely because a caller timed out.
 Within that short recovery window, failed reads retry after a three-second pause;
 the normal increasing backoff resumes afterward. A timed-out TCP session is closed
 immediately, without waiting for the grace period to expire or rebooting the module.
-In **Auto** connection mode, Bridge first gives the previously working transport
+In default **Auto** connection mode, Bridge first gives the previously working transport
 and listener up to **20 seconds** to reconnect before allowing another path to take
 over. This avoids switching between redirected AT and binary callback on a brief
 interruption. Failed reconnects do not extend the wait. The alternate path is still

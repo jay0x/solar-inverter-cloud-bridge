@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import tempfile
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -33,10 +34,21 @@ class TurnaroundTests(unittest.IsolatedAsyncioTestCase):
         for gap in (0, 0.05):
             reader = asyncio.StreamReader()
             emitted = []
+            clock = [10.0]
+            pauses = []
+
+            async def advance(seconds):
+                pauses.append(seconds)
+                clock[0] += seconds
+
+            # Test the UART spacing rule, not host scheduling within 200 ms.
+            # The separate deadline test below still uses real asyncio time.
+            transport_asyncio = SimpleNamespace(**vars(asyncio))
+            transport_asyncio.sleep = advance
             class Writer:
                 last_reply = None
                 def write(self, data):
-                    now = monotonic()
+                    now = clock[0]
                     if self.last_reply is not None and now - self.last_reply < .045:
                         return
                     self.last_reply = now
@@ -45,16 +57,20 @@ class TurnaroundTests(unittest.IsolatedAsyncioTestCase):
             writer = Writer()
             adapter = ATTransport(reader, writer, lambda kind, **fields: emitted.append((kind, fields)))
             adapter.minimum_gap = gap
-            await read_words(adapter, writer, 184, 1, timeout=.2)
-            if gap:
-                values, _, _ = await read_words(adapter, writer, 184, 1, timeout=.2)
-                self.assertEqual(values, (4,))
-            else:
-                with self.assertRaises(TimeoutError) as caught:
-                    await read_words(adapter, writer, 184, 1, timeout=.02)
-                self.assertEqual(caught.exception.received_bytes, 0)
-                self.assertGreaterEqual(caught.exception.elapsed_ms, 15)
-                self.assertEqual(emitted[-1][0], "exchange_failed")
+            with patch("custom_components.solar_inverter_bridge.core.transport.monotonic", lambda: clock[0]), \
+                 patch("custom_components.solar_inverter_bridge.core.transport.asyncio", transport_asyncio):
+                await read_words(adapter, writer, 184, 1, timeout=.2)
+                if gap:
+                    values, _, _ = await read_words(adapter, writer, 184, 1, timeout=.2)
+                    self.assertEqual(values, (4,))
+                    self.assertEqual(pauses, [0.05])
+                else:
+                    with self.assertRaises(TimeoutError) as caught:
+                        await read_words(adapter, writer, 184, 1, timeout=.02)
+                    self.assertEqual(caught.exception.received_bytes, 0)
+                    self.assertGreaterEqual(caught.exception.elapsed_ms, 15)
+                    self.assertEqual(emitted[-1][0], "exchange_failed")
+                    self.assertEqual(pauses, [])
 
     async def test_turnaround_is_inside_write_deadline_and_sends_nothing_after_cancel(self):
         reader = asyncio.StreamReader()

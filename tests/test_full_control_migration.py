@@ -39,7 +39,7 @@ class FullControlMigrationTests(unittest.TestCase):
                 db.close()
             store = Storage(path)
             try:
-                self.assertEqual(store.storage_summary()["schema"], 4)
+                self.assertEqual(store.storage_summary()["schema"], 5)
                 self.assertEqual(store.installation_id(), installation)
                 for device in ids:
                     after = store.device(device)

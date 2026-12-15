@@ -49,13 +49,18 @@ callback listener, default 8899. Its sockets enter the same admission/ownership 
 Callback source and full PN are checked, and an active owner is never replaced
 merely because another socket appears. Saved connection preferences do not add a
 second poller. No broadcast scan or UDP telemetry decoder is implemented.
+The normal per-collector limit is four live channels. Closing channels no
+longer consume this limit. A single additional slot can admit an eligible
+callback for an enrolled source and port when the owner is missing or the
+requested transport is preferred. A live duplicate of that callback cannot
+use the reserve. Passive channels are not forcibly disconnected.
 Callback management replies have a narrow, hardware-observed fixed-route mapping;
 only a validated full-PN query promotes that route to a native probe candidate.
 Native FC4 correlation remains exact. Callback heartbeat scheduling is capped at
 20 seconds, including when native collection is paused; transaction deadlines are
 unchanged. Ownership is local to this runtime, not a distributed lock across HA
-instances or a vendor cloud. There is no automatic callback-primary migration of
-an existing redirected owner.
+instances or a vendor cloud. Opt-in Automatic transport preference permits a
+serialized identity check and handover for the native Protocol 4 profile.
 An explicit Connection edit gates new polling, waits for an existing cycle and
 serializes with the device command lock and old stream lock. It saves config-entry
 preferences without replacing enrollment. Owner selection then follows the chosen

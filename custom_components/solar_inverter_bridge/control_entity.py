@@ -11,22 +11,19 @@ from .const import DOMAIN, NAME
 from .core.parameters import execution_ready
 from .core.storage import StorageError
 from .services import _admin, _actor_name
+from .inventory import async_inventory
 from .websocket_api import SIGNAL
 
 
 async def setup_controls(hass, entry, async_add_entities, factory):
     entities = {}
 
-    def load_devices(storage):
-        return [{**device, "unresolved": storage.has_unresolved(device["device_id"])}
-                for device in storage.list_devices()]
-
     async def sync():
         runtime = getattr(entry, "runtime_data", None)
         if runtime is None:
             return
         try:
-            devices = await hass.async_add_executor_job(load_devices, runtime["storage"])
+            devices, _ = await async_inventory(hass, runtime)
         except StorageError as error:
             if str(error) != "storage_backup_in_progress":
                 raise
@@ -88,10 +85,11 @@ class BridgeControl(Entity):
         if self._field is None:
             return True
         reason = self.blocked_reason
-        # A live command is busy, not an outage. write_value still rejects a
-        # second admission; an uncertain result loses this exemption immediately.
+        # Keep observed values visible during execution/read-only recovery.
+        # write_value still checks the unresolved admission barrier.
         return reason is None or (reason == "device_busy_or_unresolved"
-                                  and self._device_id in runtime["service"].active_writes)
+                                  and (self._device_id in runtime["service"].active_writes
+                                       or self._device_id in runtime["service"].operation_recovery))
 
     @property
     def blocked_reason(self):
@@ -127,6 +125,7 @@ class BridgeControl(Entity):
             attributes["transport_capabilities"] = runtime["service"].transport_capabilities(self._device)
         if self._field is not None:
             attributes["command_active"] = runtime is not None and self._device_id in runtime["service"].active_writes
+            attributes["operation_recovery"] = runtime["service"].operation_recovery.get(self._device_id) if runtime else None
             attributes["blocked_reason"] = self.blocked_reason
             attributes["write_supported"] = (execution_ready(self._field)
                 and runtime is not None and runtime["service"].transport_capabilities(self._device)["inverter_write"])

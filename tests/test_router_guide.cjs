@@ -7,28 +7,28 @@ const {execFileSync} = require("node:child_process");
 const {chromium} = require("playwright");
 const frontend = path.resolve(__dirname, "../custom_components/solar_inverter_bridge/frontend");
 const {generate, KNOWN_DOMAINS} = require(path.join(frontend, "router-guide.js"));
-const base = {router:"mikrotik", ha_ip:"192.168.10.77", router_ip:"192.168.10.1", dns_ip:"192.168.10.1", method:"dns", scope:"network", subnet:"192.168.10.0/24", collector_ip:"", selected:["iot3.eybond.com","dtu_ess.eybond.com","*.eybond.com"], extra_domains:"", lan_interface:"bridge", ha_interface:"bridge", dns_interface:"bridge", intercept_dns:false, hairpin:true};
+const base = {router:"mikrotik", ha_ip:"192.168.42.77", router_ip:"192.168.42.1", dns_ip:"192.168.42.1", method:"dns", scope:"network", subnet:"192.168.42.0/24", collector_ip:"", selected:["iot3.eybond.com","dtu_ess.eybond.com","*.eybond.com"], extra_domains:"", lan_interface:"bridge", ha_interface:"bridge", dns_interface:"bridge", intercept_dns:false, hairpin:true};
 const commands = result => result.blocks.map(item => item.code).join("\n");
 const dnsOnly = commands(generate(base));
 assert(dnsOnly.includes("match-subdomain=yes"));
 assert(!dnsOnly.includes("add chain="));
 assert.equal((dnsOnly.match(/^add name=/gm) || []).length, 1);
 assert(!dnsOnly.includes("192.0.2."));
-assert(commands(generate({...base, subnet:""})).includes("address=192.168.10.77"));
-const single = commands(generate({...base, scope:"single", subnet:"invalid hidden input", collector_ip:"192.168.10.58", method:"redirect", intercept_dns:true}));
-assert(single.includes("src-address=192.168.10.58 "));
+assert(commands(generate({...base, subnet:""})).includes("address=192.168.42.77"));
+const single = commands(generate({...base, scope:"single", subnet:"invalid hidden input", collector_ip:"192.168.42.58", method:"redirect", intercept_dns:true}));
+assert(single.includes("src-address=192.168.42.58 "));
 assert(!single.includes("SIB_GUIDE_SOURCES"));
-assert(single.includes("make-static [find where address=192.168.10.58]"));
+assert(single.includes("make-static [find where address=192.168.42.58]"));
 assert.equal((single.match(/add chain=dstnat/g)||[]).length, 3);
-for (const line of single.split("\n").filter(line => line.startsWith("add chain=dstnat"))) assert(line.includes("src-address=192.168.10.58 "));
+for (const line of single.split("\n").filter(line => line.startsWith("add chain=dstnat"))) assert(line.includes("src-address=192.168.42.58 "));
 const sharedMikrotik = commands(generate({...base,method:"redirect",intercept_dns:false,lan_interface:"",ha_interface:""}));
-assert(sharedMikrotik.includes('src-address=192.168.10.0/24 protocol=tcp dst-port=502,18899,38899'));
+assert(sharedMikrotik.includes('src-address=192.168.42.0/24 protocol=tcp dst-port=502,18899,38899'));
 assert(!sharedMikrotik.includes('address-list'));
-const externalMikrotik = commands(generate({...base,method:"redirect",intercept_dns:true,dns_ip:"192.168.10.20"}));
+const externalMikrotik = commands(generate({...base,method:"redirect",intercept_dns:true,dns_ip:"192.168.42.20"}));
 assert(!externalMikrotik.includes('address-list'));
-assert(externalMikrotik.includes('src-address=192.168.10.20 protocol=udp dst-port=53 action=accept place-before=0'));
-assert(externalMikrotik.includes('src-address=192.168.10.20 protocol=tcp dst-port=53 action=accept place-before=0'));
-for (const change of [{method:"redirect",subnet:""}, {subnet:"0.0.0.0/0"}, {extra_domains:"bad.com;reboot"}, {ha_ip:"192.168.10.77;reboot"}, {lan_interface:'bridge"; reboot'}, {selected:[]}]) assert.throws(() => generate({...base,...change}));
+assert(externalMikrotik.includes('src-address=192.168.42.20 protocol=udp dst-port=53 action=accept place-before=0'));
+assert(externalMikrotik.includes('src-address=192.168.42.20 protocol=tcp dst-port=53 action=accept place-before=0'));
+for (const change of [{method:"redirect",subnet:""}, {subnet:"0.0.0.0/0"}, {extra_domains:"bad.com;reboot"}, {ha_ip:"192.168.42.77;reboot"}, {lan_interface:'bridge"; reboot'}, {selected:[]}]) assert.throws(() => generate({...base,...change}));
 const exact = commands(generate({...base, selected:["iot3.eybond.com"]}));
 assert(!exact.includes("match-subdomain=yes"));
 assert(!exact.includes("dtu_ess.eybond.com"));
@@ -51,15 +51,15 @@ for (const name of externalDomains) {
 for (const router of ["mikrotik","openwrt","pfsense","opnsense","linux"]) {
   const result=generate({...base,router,method:"redirect",intercept_dns:true,lan_interface:"",ha_interface:"",dns_interface:""});
   const text=commands(result);
-  assert(text.includes("192.168.10.77"));
+  assert(text.includes("192.168.42.77"));
   assert(text.includes("502") && text.includes("18899") && text.includes("38899"));
   assert(!text.includes('SIB_GUIDE_SOURCES'));
   assert(!text.includes('firewall/alias/'));
   assert(!text.includes('aliases/alias'));
-  assert(text.includes('192.168.10.0/24'));
-  assert(!text.includes('192.168.10.0/26'), 'subnet must not be split into CIDR lists');
-  const one = generate({...base,router,method:'redirect',scope:'single',collector_ip:'192.168.10.58',intercept_dns:false});
-  assert.equal(one.settings.source,'192.168.10.58');
+  assert(text.includes('192.168.42.0/24'));
+  assert(!text.includes('192.168.42.0/26'), 'subnet must not be split into CIDR lists');
+  const one = generate({...base,router,method:'redirect',scope:'single',collector_ip:'192.168.42.58',intercept_dns:false});
+  assert.equal(one.settings.source,'192.168.42.58');
   assert(!commands(one).includes('SIB_GUIDE_SOURCES'));
   if (["mikrotik", "linux"].includes(router)) {
     assert(!text.includes('in-interface=""') && !text.includes('iifname ""'));
@@ -83,7 +83,7 @@ for (const router of ["mikrotik","openwrt","pfsense","opnsense","linux"]) {
   assert(external.includes("192.168.20.2"));
   assert(!external.includes('SIB_GUIDE_SOURCES'));
   if (router === 'openwrt') {
-    assert(text.includes("uci set firewall.sib_tcp_18899.src_ip='192.168.10.0/24'"));
+    assert(text.includes("uci set firewall.sib_tcp_18899.src_ip='192.168.42.0/24'"));
     assert(external.includes("uci add_list firewall.sib_dns.src_ip='!192.168.20.2'"));
     assert(!text.includes('uci add_list firewall.sib_tcp_'));
   }
@@ -98,8 +98,8 @@ for (const router of ["mikrotik","openwrt","pfsense","opnsense","linux"]) {
     assert(external.includes('before_uuid = rule_uuid'));
   }
   if (router === 'linux') {
-    assert(text.includes('ip saddr 192.168.10.0/24 tcp dport'));
-    assert(external.includes('ip saddr 192.168.10.0/24 ip saddr != 192.168.20.2'));
+    assert(text.includes('ip saddr 192.168.42.0/24 tcp dport'));
+    assert(external.includes('ip saddr 192.168.42.0/24 ip saddr != 192.168.20.2'));
   }
   const customized=generate({...base,router,method:"redirect",intercept_dns:true,lan_interface:"iot",ha_interface:"home",dns_interface:"dnsnet"});
   assert.equal(customized.settings.lan_interface,"iot");
@@ -160,21 +160,21 @@ console.log("PASS router recipes: direct IP/subnet without aliases, external DNS
     await page.getByRole("button",{name:"Generate commands",exact:true}).click();
     assert((await page.locator("#commands").innerText()).includes("add chain=dstnat"));
     assert(!(await page.locator("#commands").innerText()).includes("in-interface="));
-    assert((await page.locator("#dns-use-note").innerText()).includes("192.168.10.1"));
+    assert((await page.locator("#dns-use-note").innerText()).includes("192.168.42.1"));
     await page.locator("#scope").selectOption("single");
-    await page.locator("#collector_ip").fill("192.168.10.58");
+    await page.locator("#collector_ip").fill("192.168.42.58");
     await page.getByRole("button",{name:"Generate commands",exact:true}).click();
     assert((await page.locator("#dhcp-note").innerText()).includes("Reserve"));
-    assert((await page.locator("#commands").innerText()).includes("src-address=192.168.10.58 "));
+    assert((await page.locator("#commands").innerText()).includes("src-address=192.168.42.58 "));
     await page.locator("#scope").selectOption("network");
-    await page.locator("#ha_ip").fill("192.168.10.88");
+    await page.locator("#ha_ip").fill("192.168.42.88");
     await page.reload();
     await page.waitForFunction(() => Boolean(window.SIBRouterGuide));
     assert(await wildcard.isChecked());
     assert.equal(await page.locator('[name="domain"]:disabled').count(),6);
     await wildcard.uncheck();
     assert.equal(await page.locator('[name="domain"]:checked').count(),11);
-    assert.equal(await page.locator("#ha_ip").inputValue(),"192.168.10.88", "user corrections must survive discovery hints");
+    assert.equal(await page.locator("#ha_ip").inputValue(),"192.168.42.88", "user corrections must survive discovery hints");
     assert.equal(await page.locator("#intercept_dns").isChecked(), false, "DNS interception must not be restored from a previous visit");
     for (const router of ["mikrotik","openwrt","pfsense","opnsense","linux","other"]) {
       await page.locator("#router").selectOption(router);

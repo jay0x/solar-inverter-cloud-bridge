@@ -73,6 +73,10 @@ async def async_get_config_entry_diagnostics(hass, entry):
                         "native_identity": service.native_identity.get(identifier),
                          "configuration": {key: device[key] for key in ("control_mode", "clock_sync", "auto_reset", "enabled", "poll_interval", "policy_revision")},
                          "connection": {"connected": device["connected"], "channels": channels,
+                                        "last_tid": device["last_tid"],
+                                        "method": device["connection_options"]["method"],
+                                        "preferred_transport": device["connection_options"].get("preferred_transport", "last"),
+                                        "events": list(service.links.rows[identifier]),
                                         "transport": device.get("transport"), "route": device.get("route")},
                          "capabilities": device.get("capabilities"), "capability_reason": device.get("capability_reason"),
                          "control_availability": device["control_availability"],
@@ -99,6 +103,9 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "home_assistant": {"version": HA_VERSION, "python": platform.python_version(), "time_zone": hass.config.time_zone},
         "artifact": await hass.async_add_executor_job(artifact_metadata),
          "runtime": {"started_at": service.started_at, "listening": state["listening"],
+                    "schedulers": service.scheduler_health(),
+                    "link_history": {"pending": len(service.links.pending), "dropped": service.links.dropped,
+                                     "error": service.links.error},
                      "listeners": service.listeners, "degraded": state["degraded"],
                     "active_tasks": sum(not task.done() for task in service.tasks), "queued_commands": sum(service._queued.values()),
                     "allowed_source_rules": len(service.sources), "rejected_connections": service.rejected, "admission_counters": dict(service.reject_reasons)},
@@ -115,7 +122,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
                                "serialized_sample_bytes": incidents["serialized_sample_bytes"],
                                "dropped_events": incidents["dropped_events"], "evicted_incidents": incidents["evicted_incidents"],
                                "persistence": incidents["persistence"], "persistence_error": incidents["persistence_error"]},
-        "profile_discovery": [{"reference":f"candidate_{index+1}",**{key:value for key,value in search.items() if key!="collector_sha256"}}
+        "profile_discovery": [{"reference":f"candidate_{index+1}",**{key:value for key,value in search.items() if key not in ("collector_sha256", "device_id")}}
                               for index,search in enumerate(state.get("profile_searches",[]))],
         "redaction": "Names, source IPs, collector identities, device/operation IDs, credentials, paths, and raw frames are omitted.",
     }

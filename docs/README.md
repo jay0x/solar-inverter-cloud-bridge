@@ -23,6 +23,8 @@ installation package. Developer guides remain in the source repository.
 | [Contributing](development/contributing.md) | Actual code layout, environments and scope of changes |
 | [Architecture](development/architecture.md) | Runtime, transport, profile and HA adapter boundaries |
 | [Control and storage](development/control-and-storage.md) | Permissions, durable commands, schema and recovery guarantees |
+| [Operation recovery](development/operation-recovery.md) | UUID inspection, durable fencing and recovery receipts |
+| [Bounded recovery](development/bounded-recovery.md) | Explicit single-attempt risk authorization and completion |
 | [Diagnostics](development/diagnostics.md) | Capture, analysis, privacy, export and offline replay |
 | [Frontend](development/frontend.md) | UI behavior, accessibility, entity history and branding |
 | [Testing](development/testing.md) | Check selection and reproducible commands |

@@ -1,6 +1,7 @@
 // Real Chromium journeys against synthetic HA data. No live HA access or writes.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const {execFileSync} = require("node:child_process");
@@ -12,7 +13,7 @@ const parameters = JSON.parse(execFileSync("python3", ["-c", "import json; from 
 const profileParameters = JSON.parse(execFileSync("python3", ["-c", "import json; from custom_components.solar_inverter_bridge.core.drivers import fields_for; from custom_components.solar_inverter_bridge.core.parameters import inventory; print(json.dumps({key:inventory(fields_for(key)) for key in ('modbus_protocol_4','smg_4','must_pv3300','smg_legacy','pi30','pi18','deye_lv','hopewind_0237')}))"], {cwd: root, encoding: "utf8"}));
 const profileLayers = JSON.parse(execFileSync("python3", ["-c", "import json; from custom_components.solar_inverter_bridge.core.profile_layers import describe_profile as d; print(json.dumps({'reference':d('modbus_protocol_4',identity={'protocol_number':4,'model_code':32771},evidence='observed'),'unknown':d('smg_4',binding={'signature':[4,45678]},basis='family_shape_and_two_snapshots',evidence='proposal'),'pi30':d('pi30',basis='family_shape_and_two_snapshots',evidence='proposal'),'must':d('must_pv3300',binding={'signature':[[20000,20566],[20001,3300]]},basis='source_identity_anchors_and_two_snapshots',evidence='proposal')}))"], {cwd: root, encoding: "utf8"}));
 const fixture = {
-  listening: true, recorder_available: true, rejected: 0, last_error: null, allowed_sources: ["192.168.10.0/24"], pending: [], parameters,
+  listening: true, recorder_available: true, rejected: 0, last_error: null, allowed_sources: ["192.168.42.0/24"], pending: [], parameters,
   devices: [{device_id: "test-device", ha_device_id: "native-ha-device", name: "House inverter", profile_id: "modbus_protocol_4", control_mode: "full", clock_sync: false,
     profile_layers: profileLayers.reference,
     enabled: true, poll_interval: 10, connected: true, stale: false, age_seconds: 3, unresolved: 0,
@@ -80,7 +81,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     }
     return incidentView(request.device_id);
   }
-  if (request.type.endsWith('/network_hints')) return {ha_ip:'192.168.10.77',subnet:'192.168.10.0/24',router_ip:'192.168.10.1',dns_ip:'192.168.10.1',addresses:[{address:'192.168.10.77',network:'192.168.10.0/24',default:true}]};
+  if (request.type.endsWith('/network_hints')) return {ha_ip:'192.168.42.77',subnet:'192.168.42.0/24',router_ip:'192.168.42.1',dns_ip:'192.168.42.1',addresses:[{address:'192.168.42.77',network:'192.168.42.0/24',default:true}]};
   if (request.type.endsWith('/journal')) {
     const records=Array.from({length:405},(_,i)=>({operation_id:'journal-'+i,setting_key:'primary_output_priority',state:'completed',outcome:'confirmed'}));
     return {offset:request.offset,limit:request.limit,retained:records.length,max_operations:100000,records:records.slice(request.offset,request.offset+request.limit)};
@@ -93,7 +94,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     if (request.action==='read') return observed();
     if (request.action.startsWith('prepare')) {
       if (window.endpointBadDns) throw new Error('collector_destination_not_local');
-      return {...observed(),requested_endpoint:request.value,resolved_addresses:['192.168.10.77'],destination_is_local:true,prepared_action:request.action==='prepare_restore'?'restore':'write'};
+      return {...observed(),requested_endpoint:request.value,resolved_addresses:['192.168.42.77'],destination_is_local:true,prepared_action:request.action==='prepare_restore'?'restore':'write'};
     }
     if (request.action==='check' || request.action==='accept_current') {
       const operation=endpointOperations[request.operation_id];
@@ -103,7 +104,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     if (!request.acknowledged) throw new Error('acknowledgement_required');
     if (!endpointOperations[request.operation_id]) {
       if (request.expected_value!==endpointBackend.endpoint) throw new Error('collector_endpoint_baseline_changed');
-      const operation={operation_id:request.operation_id,request:{...request,key:'collector_server_endpoint',collector_action:request.action},write_plan:{...observed(),resolved_addresses:['192.168.10.77']},state:'completed',outcome:'confirmed',unresolved:false};
+      const operation={operation_id:request.operation_id,request:{...request,key:'collector_server_endpoint',collector_action:request.action},write_plan:{...observed(),resolved_addresses:['192.168.42.77']},state:'completed',outcome:'confirmed',unresolved:false};
       if (request.action!=='apply') {endpointBackend.saved_endpoint ||= endpointBackend.endpoint; endpointBackend.endpoint=request.value;operation.last_observed_value=request.value;}
       else endpointBackend.session_ref='endpoint-after-'+request.operation_id;
       endpointOperations[request.operation_id]=operation;endpointBackend.latest_operation=operation;persist();
@@ -118,7 +119,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
   }
   if (request.type.endsWith('/set_connection')) {
     const device=state.devices.find(d=>d.device_id===request.device_id);
-    device.connection_options={method:request.method,collector_ip:request.collector_ip,callback_host:request.callback_host,callback_port:request.callback_port,udp_port:request.udp_port};
+    device.connection_options={method:request.method,preferred_transport:request.preferred_transport,collector_ip:request.collector_ip,callback_host:request.callback_host,callback_port:request.callback_port,udp_port:request.udp_port};
     const result={request_id:request.request_id,device_id:request.device_id,state:device.enabled?'waiting':'saved_paused',sent:device.enabled};
     state.connection_requests=[result];return structuredClone(result);
   }
@@ -173,7 +174,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
   const page = await context.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
-  const out = process.env.SIB_SCREENSHOTS || "/tmp/opencode/sib-ui";
+  const out = process.env.SIB_SCREENSHOTS || path.join(os.tmpdir(), "sib-ui");
   fs.mkdirSync(out, {recursive: true});
   const panel = () => page.locator("solar-inverter-bridge-panel");
   const refresh = () => page.evaluate(() => window.testPanel._load());
@@ -325,6 +326,14 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     await refresh();
     assert.match(await panel().innerText(), /Nov 2, 2026/);
     assert.match(await panel().innerText(), /3:34:56/);
+    await page.evaluate(() => {
+      state.devices[0].last_tid=43;
+      state.devices[0].link_history=[{event:'owner_lost',at:state.devices[0].last_issue.occurred_at,reason:'planned_tid_rotation',tid:65535,transport:'binary',port:8899}];
+    });
+    await refresh();
+    await page.locator('[data-disclosure^="link-history:"] > summary').click();
+    assert.match(await panel().innerText(), /43 \/ 65535/);
+    assert.match(await panel().innerText(), /planned tid rotation · TID 65535/);
     const downloaded = page.waitForEvent('download');
     await page.getByRole('button',{name:'Download diagnostics'}).click();
     const download = await downloaded;
@@ -332,7 +341,11 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     assert.equal(diagnostic.schema,2);
     assert.equal(diagnostic.parameter_inventory.length,51);
     assert.equal(diagnostic.recent_issues[0].register_address,630);
-    assert.equal(diagnostic.frontend.version,'0.28.0');
+    assert.equal(diagnostic.frontend.version,'0.31.0');
+    const text = await page.evaluate(() => testPanel._changeText({
+      setting_key:'primary_output_priority',desired_value:'sbu',outcome:'unknown',
+      resolution:'superseded_under_bounded_risk',unresolved:false},testPanel._status));
+    assert.match(text,/original outcome unknown/);
     console.log('PASS timestamped issue in HA time zone and backend diagnostics download');
     await page.evaluate(()=>{
       window.previousOps=state.devices[0].operations;
@@ -418,7 +431,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     await refresh();
     assert(await page.locator('.connection-domains').isVisible());
     await page.evaluate(() => {
-      state.pending=[{identity_sha256:'first-collector',identity_ref:'sha256:first',source:'192.168.10.58',transport:'at',listener_port:18899,ready:false,snapshots:0}];
+      state.pending=[{identity_sha256:'first-collector',identity_ref:'sha256:first',source:'192.168.42.58',transport:'at',listener_port:18899,ready:false,snapshots:0}];
     });
     await refresh();
     assert(await page.getByRole('button',{name:'Use this connection'}).isVisible());
@@ -438,12 +451,12 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
       for(const width of [360,390,768,1440]) {
         await page.setViewportSize({width,height:1000});
         await geometry();
-        const button=await page.locator('[data-action="choose-collector"]').boundingBox();
-        assert(button.y+button.height<1000,'found connection action is below the first screen');
+        const button=await page.evaluate(()=>testPanel.querySelector('[data-action="choose-collector"]').getBoundingClientRect().toJSON());
+        assert(button.height>0 && button.bottom<1000,'found connection action is hidden or below the first screen');
         await page.screenshot({path:path.join(out,`first-connection-${width}-${dark?'dark':'light'}.png`),fullPage:true});
       }
     }
-    await page.evaluate(()=>{holdVerification=true;state.pending.push({...state.pending[0],identity_sha256:'other-collector',identity_ref:'sha256:other',source:'192.168.10.59'});});
+    await page.evaluate(()=>{holdVerification=true;state.pending.push({...state.pending[0],identity_sha256:'other-collector',identity_ref:'sha256:other',source:'192.168.42.59'});});
     await refresh();
     assert.equal(await page.locator('[data-action="choose-collector"]:visible').count(),2);
     const verificationCalls=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/verify')).length);
@@ -480,7 +493,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     await page.getByRole("button", {name: "Add inverter", exact: true}).click();
     await page.locator("#setup-name").fill("Garage inverter");
     await page.getByRole("button", {name: "Continue", exact: false}).click();
-    await page.evaluate(() => { state.pending=[{identity_sha256:'a'.repeat(64),identity_ref:'sha256:test',source:'192.168.10.1',ready:false,snapshots:0}]; });
+    await page.evaluate(() => { state.pending=[{identity_sha256:'a'.repeat(64),identity_ref:'sha256:test',source:'192.168.42.1',ready:false,snapshots:0}]; });
     await refresh();
     await page.getByRole("button", {name: "Use this connection"}).click();
     await page.getByRole("heading", {name: "Ready to add"}).waitFor();
@@ -783,19 +796,19 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     await page.locator('#connection-method').selectOption('callback');
     await page.getByRole('button',{name:'Connect collector',exact:true}).click();
     assert.equal(await connectionCount(),beforeCallback);
-    await page.locator('#collector-ip').fill('192.168.10.58');
+    await page.locator('#collector-ip').fill('192.168.42.58');
     await refresh();
-    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.10.58');
+    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.42.58');
     await page.getByRole('button',{name:'Connect collector',exact:true}).click();
     await page.waitForFunction(()=>state.connection_requests?.[0]?.state==='waiting');
     const callbackRequest=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/connect_collector')).at(-1));
     assert.equal(callbackRequest.method,'callback');
-    assert.equal(callbackRequest.callback_host,'192.168.10.77');
+    assert.equal(callbackRequest.callback_host,'192.168.42.77');
     assert.equal(callbackRequest.callback_port,8899);assert.equal(callbackRequest.udp_port,58899);
     await page.reload();
     await page.getByRole('heading',{name:'Connect your Wi-Fi collector',exact:true}).waitFor();
     assert.equal(await connectionCount(),0,'Reload must not automatically resend a callback');
-    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.10.58');
+    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.42.58');
     await page.getByRole('button',{name:'Connect collector',exact:true}).click();
     assert.equal(await page.evaluate(()=>calls.find(c=>c.type.endsWith('/connect_collector')).request_id),callbackRequest.request_id);
     await page.evaluate(()=>{state.connection_requests[0].state='disconnected';});
@@ -839,9 +852,9 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     const beforeChange=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/set_connection')).length);
     await changeConnection('callback');
     assert(await page.locator('[data-action="connection-next"]').isDisabled());
-    await page.locator('#collector-ip').fill('192.168.10.58');
+    await page.locator('#collector-ip').fill('192.168.42.58');
     await refresh();
-    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.10.58');
+    assert.equal(await page.locator('#collector-ip').inputValue(),'192.168.42.58');
     await page.locator('[data-action="connection-next"]').click();
     assert.equal(await highlighted('save-connection'),true);
     await page.getByRole('button',{name:'Close',exact:true}).click();
@@ -853,15 +866,21 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     assert.equal(await page.locator('[data-action="save-connection"]').count(),0);
     const savedConnection=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/set_connection')).at(-1));
     assert.equal(savedConnection.device_id,'test-device');
-    assert.equal(savedConnection.collector_ip,'192.168.10.58');
+    assert.equal(savedConnection.collector_ip,'192.168.42.58');
     assert.match(await panel().innerText(),/Connection preference saved/);
     assert.equal(await page.evaluate(()=>state.devices.length),1);
     for (const width of [360,1440]) {await page.setViewportSize({width,height:1000});await overflow();}
+    await changeConnection('auto');
+    await page.locator('#preferred-transport').selectOption('binary');
+    await page.locator('[data-action="connection-next"]').click();
+    assert.match(await panel().innerText(), /Automatic · Prefer Binary/);
+    await page.getByRole('button',{name:'Save connection',exact:true}).click();
+    await page.waitForFunction(()=>state.devices[0].connection_options?.preferred_transport==='binary');
     await changeConnection('redirect');
     await page.locator('[data-action="connection-next"]').click();
     await page.getByRole('button',{name:'Save connection',exact:true}).click();
     await page.waitForFunction(()=>state.devices[0].connection_options?.method==='redirect');
-    assert.equal(await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/set_connection')).at(-1).collector_ip),'192.168.10.58');
+    assert.equal(await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/set_connection')).at(-1).collector_ip),'192.168.42.58');
     await page.locator('#poll-enabled').check();
     await page.getByRole('button',{name:'Save collection settings',exact:true}).click();
     await page.waitForFunction(()=>state.devices[0].enabled);
@@ -944,6 +963,48 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     });
     await refresh();
     console.log('PASS post-write refresh retains controls; queue timeout preserves draft without pending replay');
+
+    await page.evaluate(()=>{
+      window.beforeAutomatic=structuredClone(state.devices[0]);
+      const d=state.devices[0];
+      d.settings.primary_output_priority='sub';d.settings_available=true;
+      d.unresolved=1;d.operation_recovery='checking';
+      d.operations=[{operation_id:'auto-actual',setting_key:'primary_output_priority',desired_value:'sbu',
+        previous_value:'sub',state:'reconciling',outcome:'uncertain',unresolved:true,last_observed_value:'sub'}];
+      testPanel._pending['test-device']={operation_id:'auto-actual',key:'primary_output_priority',value:'sbu'};
+      testPanel._drafts={};testPanel._baselines={};testPanel._editingField=null;
+      testPanel._render();
+    });
+    await refresh();
+    await page.evaluate(()=>testPanel._render());
+    await page.locator('[data-action="edit"][data-value="primary_output_priority"]').click();
+    await page.locator('#edit-primary_output_priority').selectOption('suf');
+    assert(await page.locator('[data-action="apply"][data-value="primary_output_priority"]').isDisabled());
+    const callsBeforeAutomatic=await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/apply')).length);
+    await page.evaluate(()=>{
+      const d=state.devices[0];d.unresolved=0;d.operation_recovery=null;
+      Object.assign(d.operations[0],{state:'completed',unresolved:false,resolution:'auto_accepted_current_value'});
+    });
+    await refresh();
+    assert.equal(await page.locator('#edit-primary_output_priority').inputValue(),'suf');
+    assert(await page.locator('[data-action="apply"][data-value="primary_output_priority"]').isEnabled());
+    assert.equal(await page.evaluate(()=>testPanel._pending['test-device']),undefined);
+    assert.equal(await page.evaluate(()=>calls.filter(c=>c.type.endsWith('/apply')).length),callsBeforeAutomatic);
+    await page.evaluate(()=>testPanel._render());
+    assert.match(await panel().innerText(),/Automatically kept observed SUB; controls unlocked/);
+    await page.evaluate(()=>{
+      Object.assign(state.devices[0].operations[0],{outcome:'rejected',resolution:null,reason:'inverter_rejected_modbus_3'});
+    });
+    await refresh();
+    await page.evaluate(()=>testPanel._render());
+    assert.match(await panel().innerText(),/inverter rejected SBU/);
+    assert.doesNotMatch(await panel().innerText(),/changed from SUB to SBU/);
+    await page.evaluate(()=>{
+      state.devices[0]=window.beforeAutomatic;
+      testPanel._drafts={};testPanel._baselines={};testPanel._editingField=null;testPanel._saveDrafts();testPanel._render();
+    });
+    await refresh();
+    console.log('PASS automatic acceptance reports actual value, retains drafts and unlocks focused editors without replay; rejection never claims success');
 
     await page.evaluate(() => {window.originalTestDevices=structuredClone(state.devices);state.devices[0].capabilities={inverter_write:false,module_reset:false};state.devices[0].transport='binary';state.devices[0].capability_reason='Binary monitoring only';testPanel._navigate('sib/device/test-device/settings');});
     await refresh();

@@ -1,7 +1,7 @@
 # Ports, collector protocols, and inverter profiles
 
 Solar Inverter Cloud Bridge technical reference for users and contributors.
-Current source candidate: integration 1.0.1 / panel 0.28.0. Checks and hardware qualification
+Version: integration 1.3.1 / panel 0.31.0. Checks and hardware qualification
 are described in `docs/verification/README.md` in the source repository.
 
 **Implemented now:** mixed AT/binary EyeBond on TCP 502/18899/38899, the native
@@ -345,7 +345,7 @@ Protocol 4 setting writes after current-session qualification; accepted profiles
 after the warning. Permission is bound to the profile definition digest/signature/
 route; it survives restart but is not silently carried to changed evidence. Protocol 4
 clock writes use the qualified executor on both transports; binary module reset is
-not implemented. Possible-send failures remain unresolved;
+not implemented. Possible-send failures enter read-only reconciliation;
 reconnect does not replay the command. An outer binary ACK alone does not prove an
 inverter setting changed.
 
