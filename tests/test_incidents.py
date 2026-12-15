@@ -1032,8 +1032,16 @@ class SQLiteRecorderTests(unittest.IsolatedAsyncioTestCase):
                     release.wait(3)
                 job = asyncio.create_task(storage.async_call(block))
                 self.assertTrue(await asyncio.to_thread(entered.wait, 1))
-                recorder.record_issue(ISSUE, CONTEXT)
-                await asyncio.sleep(0)
+                # Encoding runs in a thread. A loop turn is not proof that the
+                # save reached SQLite's queue; synchronize on the actual enqueue.
+                queued = asyncio.Event()
+                put = storage.queue.put_nowait
+                def signal_put(item):
+                    put(item)
+                    queued.set()
+                with patch.object(storage.queue, "put_nowait", signal_put):
+                    recorder.record_issue(ISSUE, CONTEXT)
+                    await asyncio.wait_for(queued.wait(), 1)
                 # If incident_save used synchronous call, this loop checkpoint
                 # would block behind the deliberately held SQLite worker.
                 await asyncio.wait_for(asyncio.sleep(0), 0.1)
