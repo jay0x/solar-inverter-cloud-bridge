@@ -99,6 +99,8 @@ async def test_settings_status_and_native_agree_across_disconnect_reconnect_and_
     # Saved maintenance preferences remain editable with paused/unsupported execution.
     for key in ("clock_sync", "auto_reset"):
         await hass.services.async_call("switch", "turn_on", {"entity_id": entities[key]}, blocking=True, context=admin)
+        # The service returns before dispatcher-driven entity refreshes settle.
+        await hass.async_block_till_done()
         assert hass.states.get(entities[key]).state == "on"
     device = await hass.async_add_executor_job(storage.device, identifier)
     assert device["clock_sync"] and device["auto_reset"]
