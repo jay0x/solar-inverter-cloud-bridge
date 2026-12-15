@@ -341,7 +341,7 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     assert.equal(diagnostic.schema,2);
     assert.equal(diagnostic.parameter_inventory.length,51);
     assert.equal(diagnostic.recent_issues[0].register_address,630);
-    assert.equal(diagnostic.frontend.version,'0.31.0');
+    assert.equal(diagnostic.frontend.version,'0.31.1');
     const text = await page.evaluate(() => testPanel._changeText({
       setting_key:'primary_output_priority',desired_value:'sbu',outcome:'unknown',
       resolution:'superseded_under_bounded_risk',unresolved:false},testPanel._status));
@@ -1038,12 +1038,31 @@ element.hass = {user: {id: 'test-admin'}, callWS: async function(request) {
     await zip;
     assert.equal(await page.evaluate(() => calls.filter(call=>call.type.endsWith('/compatibility') && call.action==='download').at(-1).include_raw),true);
     await page.getByRole('button',{name:'Stop collection',exact:true}).click();
-    await page.locator('summary').filter({hasText:'Advanced: silent collector bootstrap'}).click();
-    await page.locator('#bootstrap-preference').selectOption('binary');
+    const bootstrapSummary = page.locator('summary').filter({hasText:'Advanced: silent collector bootstrap'});
+    const bootstrapSelect = page.locator('#bootstrap-preference');
+    const bootstrapSave = page.getByRole('button',{name:'Save bootstrap preference',exact:true});
+    const networkCalls = () => page.evaluate(()=>calls.filter(c=>c.type.endsWith('/configure_network')).length);
+    const beforeBootstrap = await networkCalls();
+    await bootstrapSummary.click();
+    await bootstrapSelect.selectOption('binary');
+    // Let polling replace the form, including the gap between editing and Save.
+    await bootstrapSelect.blur();
+    const oldSelect = await bootstrapSelect.elementHandle();
+    await refresh();
+    assert(await oldSelect.evaluate(node=>!node.isConnected), 'Expected a real status redraw');
+    assert(await bootstrapSave.isVisible(), 'Polling closed the silent collector settings');
+    assert.equal(await bootstrapSelect.inputValue(), 'binary');
     assert.equal(await highlighted('bootstrap-save'),true);
-    await page.getByRole('button',{name:'Save bootstrap preference',exact:true}).click();
+    assert.equal(await networkCalls(),beforeBootstrap);
+    await bootstrapSave.click();
+    await refresh();
+    assert.equal(await networkCalls(),beforeBootstrap+1);
     assert.equal(await page.evaluate(() => state.bootstrap_preference),'binary');
     assert.equal(await highlighted('bootstrap-save'),false);
+    assert(await bootstrapSave.isVisible());
+    await bootstrapSummary.click();
+    await refresh();
+    assert(await bootstrapSelect.isHidden(), 'Polling reopened the manually collapsed section');
     await page.evaluate(() => {testPanel._reportOpen=false;state.devices=structuredClone(window.originalTestDevices);testPanel._navigate('sib');});
     console.log('PASS binary capability locks and zero-device report workflow: metadata, coverage, ZIP, explicit raw opt-in, stop and override');
 

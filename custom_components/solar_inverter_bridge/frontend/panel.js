@@ -93,12 +93,12 @@ class SolarInverterBridgePanel extends HTMLElement {
       if (this._routerHints?.[key]) hints.set(key, this._routerHints[key]);
     }
     hints.set("addresses", JSON.stringify(this._routerHints?.addresses || []));
-    return "/solar_inverter_bridge/routers.html?v=0.31.0#" + hints.toString();
+    return "/solar_inverter_bridge/routers.html?v=0.31.1#" + hints.toString();
   }
 
   async _loadCollectorDomains() {
     try {
-      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.31.0");
+      const response = await fetch("/solar_inverter_bridge/collector-domains.json?v=0.31.1");
       if (!response.ok) throw new Error("Domain catalogue unavailable");
       this._collectorDomains = await response.json();
     } catch (_) {
@@ -403,7 +403,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     const firstSetup = !selected && !devices.length;
     const support = this._wizard || selected ? "" : this._disclosure("home-help", "Diagnostics", this._compatibilityView(status, !firstSetup));
     const flowError = selected && this._tab === 'connection' && this._connectionFlow?.device === selected.device_id;
-    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.31.0"><div class="sib"></div>`;
+    if (!this.querySelector(".sib")) this.innerHTML = `<link rel="stylesheet" href="/solar_inverter_bridge/panel.css?v=0.31.1"><div class="sib"></div>`;
     this.querySelector(".sib").innerHTML = `<header class="appbar"><button class="icon-button" aria-label="Open Home Assistant menu" data-action="menu">${this._icon("menu")}</button>
       <img class="brand-logo" src="/solar_inverter_bridge/icon.png" srcset="/solar_inverter_bridge/icon@2x.png 2x" width="32" height="32" alt=""><span class="brand">Solar Inverter Cloud Bridge</span><span class="local-label">Local connection</span></header>
       <main class="${this._wizard || firstSetup ? "setup-layout" : ""}">${this._loadError || (this._error && !flowError) ? `<div class="banner attention" role="alert">${this._icon("info")}<span>${this._escape(this._errorMessage(this._loadError || this._error))}</span><button class="text-button" data-action="dismiss">Dismiss</button></div>` : ""}${body}${support}</main>${this._removeDialog(status)}`;
@@ -1106,7 +1106,7 @@ class SolarInverterBridgePanel extends HTMLElement {
         ${report.analysis ? `<h3>Coverage</h3><p>${Object.entries(report.analysis.coverage || {}).map(([key, value]) => `${this._escape(this._valueLabel(key))}: ${this._escape(value)}`).join(" · ")}</p><ul>${(report.analysis.findings || []).map(item => `<li><strong>${this._escape(this._valueLabel(item.code))}</strong>: ${this._escape(item.next_action)}</li>`).join("")}</ul>` : ""}
         <label class="switch-label"><input id="report-raw" type="checkbox" data-draft="report:raw" ${this._draft("report", "raw", false) ? "checked" : ""}> Include raw protocol exchange</label><p class="field-help">Original bytes may contain hardware identifiers or network settings. Without them, unknown parser failures may not be reproducible. The description you entered is included; review it before sharing. Nothing is uploaded automatically.</p>
         <div class="actions"><button data-action="compatibility-download">Download compatibility ZIP</button><button data-action="compatibility-copy" ${report.analysis ? "" : "disabled"}>Copy issue description</button></div>
-        <details><summary>Advanced: silent collector bootstrap</summary><p>Applies to new silent connections on all ports. Port numbers are hints, not protocol proof. With shared NAT, isolate the collector during setup if its dialect cannot be identified.</p><label class="field-label" for="bootstrap-preference">Transport override</label><select id="bootstrap-preference" data-draft="network:bootstrap"><option value="auto" ${this._draft("network", "bootstrap", status.bootstrap_preference || "auto") === "auto" ? "selected" : ""}>Auto</option><option value="at" ${this._draft("network", "bootstrap", status.bootstrap_preference) === "at" ? "selected" : ""}>AT</option><option value="binary" ${this._draft("network", "bootstrap", status.bootstrap_preference) === "binary" ? "selected" : ""}>Binary EyeBond</option></select><button data-action="bootstrap-save">Save bootstrap preference</button></details>` : ""}</section>`;
+        <details data-disclosure="silent-collector-bootstrap"><summary>Advanced: silent collector bootstrap</summary><p>Applies to new silent connections on all ports. Port numbers are hints, not protocol proof. With shared NAT, isolate the collector during setup if its dialect cannot be identified.</p><label class="field-label" for="bootstrap-preference">Transport override</label><select id="bootstrap-preference" data-draft="network:bootstrap"><option value="auto" ${this._draft("network", "bootstrap", status.bootstrap_preference || "auto") === "auto" ? "selected" : ""}>Auto</option><option value="at" ${this._draft("network", "bootstrap", status.bootstrap_preference) === "at" ? "selected" : ""}>AT</option><option value="binary" ${this._draft("network", "bootstrap", status.bootstrap_preference) === "binary" ? "selected" : ""}>Binary EyeBond</option></select><button data-action="bootstrap-save">Save bootstrap preference</button></details>` : ""}</section>`;
   }
 
   _issueSearchLink(value) {
@@ -1571,7 +1571,7 @@ class SolarInverterBridgePanel extends HTMLElement {
     if (action === "journal") return this._downloadJournal();
     if (action === "download") {
       return this._call({type: "solar_inverter_bridge/diagnostics"}, diagnostic => {
-        diagnostic.frontend = {version: "0.31.0", view: this._tab};
+        diagnostic.frontend = {version: "0.31.1", view: this._tab};
         const url = URL.createObjectURL(new Blob([JSON.stringify(diagnostic, null, 2)], {type: "application/json"}));
         const link = document.createElement("a"); link.href = url; link.download = "solar-inverter-bridge-diagnostics.json"; link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);

@@ -5,10 +5,10 @@
 - Product: **Solar Inverter Cloud Bridge**.
 - Maintainer: **jay0x**; repository: [jay0x/solar-inverter-cloud-bridge](https://github.com/jay0x/solar-inverter-cloud-bridge).
 - Integration domain and component directory: `solar_inverter_bridge`.
-- Release: **1.3.1**, panel **0.31.0**, ledger schema **5**, incident schema **1**.
+- Release: **1.3.2**, panel **0.31.1**, ledger schema **5**, incident schema **1**.
 - Tested minimum Home Assistant version: **2026.10.4**; tested HACS version: **2.0.5**.
 
-The public repository is included in the default HACS catalog. Version 1.3.1 is
+The public repository is included in the default HACS catalog. Version 1.3.2 is
 a normal release, not a pre-release. Current
 checks and installation evidence are in [verification](../verification/README.md).
 Home Assistant Marketplace uses the same `hacs/default` catalog and `hacs.json`;
@@ -63,19 +63,31 @@ agreement with the code and the scope of hardware claims still require review.
 
 ## Release checks
 
+**No release until the required tests pass for the exact candidate.** A passing
+branch run does not cover the separate tag run. Missing, pending, skipped,
+canceled or failed required checks block publication. If a test cannot run in
+one environment, run it in a suitable environment and record the result.
+Investigate intermittent failures, fix the cause and cover the failure with a
+regression test. Do not retry until green, weaken assertions or disable checks.
+
 1. Finish the documentation review and applicable suites in [testing](testing.md).
    Verify source hashes, retained IDs/preferences and UI behavior on an authorized
    test installation, with a fresh snapshot before changes.
-2. On publication authorization, push the reviewed changes. Run **Test candidate**
-   and **Validate integration metadata**. Fix failures without suppressing required
-   checks. Verify documentation and issue URLs, repository description and topics.
+2. Push the reviewed commit to `main`. Require successful push runs of **Test
+   candidate** (offline, HA, docs, panel and router tests) and **Validate
+   integration metadata** (HACS and Hassfest). Verify the ref, commit SHA, job
+   and step results. Check documentation and issue URLs, description and topics.
 3. Verify HACS installation of the intended candidate. Source deployment alone is
    not proof that HACS can install it.
-4. When release publication is requested, use a tag matching the manifest version
-   and publish a GitHub Release with supported features and limitations. A tag
-   alone is not a release. A manual ZIP is optional and requires explicit build
+4. Push a new `v<manifest version>` tag at that exact SHA **before** creating the
+   GitHub Release. Wait for both workflows triggered by the tag push and verify
+   their results separately. Never let release creation implicitly create the tag.
+5. Recheck that `main` and the tag still point to the tested SHA. Publish from
+   the existing tag with supported features and limitations. Verify the published
+   release, tag and checks. Record the SHA and both sets of run IDs. Do not move
+   a published tag. A manual ZIP is optional and requires explicit build
    authorization and verification; workflows do not automatically publish one.
-5. This repository is already listed in the default HACS catalog; subsequent releases
+6. This repository is already listed in the default HACS catalog; subsequent releases
    do not require another inclusion pull request.
 
 ## Official references

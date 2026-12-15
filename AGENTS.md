@@ -78,3 +78,8 @@
 - Before a release, recheck documentation against the exact candidate: installation,
   profile/control inventories, limitations, versions, links and licenses. Follow
   `docs/development/publication.md`; passing link checks alone is insufficient.
+- Never publish before the required tests pass. Reproduce reported failures and
+  add regression coverage. Verify successful GitHub Actions runs for both `main`
+  and the version tag at the same commit, including browser, HACS and Hassfest
+  checks. Push the tag first; publish the release only after its checks finish.
+  Do not ignore a failure or rerun a flaky test just to get a green result.

@@ -27,7 +27,7 @@ Keep the collector ports restricted to your trusted local network.
   manual report sharing, including for already recognized inverters.
 
 Runs inside Home Assistant Core without a separate app, MQTT broker or vendor-cloud
-account. Version **1.3.1** includes panel **0.31.0**. Included in the default HACS catalog.
+account. Version **1.3.2** includes panel **0.31.1**. Included in the default HACS catalog.
 
 ## Inverter models
 
@@ -119,7 +119,7 @@ Assistant instance or a vendor cloud; keep one active controller.
 ## Install through HACS
 
 1. Open HACS and search for **Solar Inverter Cloud Bridge**.
-2. Download **v1.3.1**; beta versions are not required for this release.
+2. Download **v1.3.2**; beta versions are not required for this release.
 3. Restart Home Assistant.
 4. Add **Solar Inverter Cloud Bridge** from **Settings → Devices & services →
    Add integration**. The integration domain is `solar_inverter_bridge`.

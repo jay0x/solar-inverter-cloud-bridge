@@ -4,7 +4,17 @@ Software checks, installation acceptance and physical-device evidence are separa
 The commands below do not establish support for every inverter or firmware.
 See the [testing guide](../development/testing.md) for reproducible checks.
 
-## Release 1.3.1
+## Version 1.3.2
+
+- Fingerprint: `1f18b96fbcf6c86f0fbb8ed3a206e63d87d6b48b405c8886b17dc0f44d72dfb1`.
+  Panel 0.31.1; operation schema 5.
+- The browser regression reproduced a collapsed silent collector bootstrap
+  editor on panel 0.31.0. On 0.31.1 it forces a status redraw after selection,
+  verifies that the editor stays open with its draft intact, checks exactly one
+  request on Save and confirms that a manually collapsed editor stays closed.
+  Both browser suites and all 47 HA integration tests passed locally.
+
+## Withdrawn release 1.3.1
 
 - Fingerprint: `c66bddcc7ac2acbeb4713ab4726e8d561b731b4128f84da9d62c46357293b8a8`.
   Panel 0.31.0; operation schema 5.
