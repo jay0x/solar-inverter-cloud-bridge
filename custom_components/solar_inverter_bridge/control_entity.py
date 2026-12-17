@@ -132,10 +132,14 @@ class BridgeControl(Entity):
             if runtime is not None:
                 attributes["control_availability"] = runtime["service"].control_availability(self._device, self._key)
                 freshness = runtime["service"].settings_freshness(self._device, self._key)
-                attributes["observation_freshness"] = freshness
+                # Elapsed time alone must not generate a state_changed event on
+                # every poll. Keep the live clocks in status and controller_v1.
+                attributes["observation_freshness"] = {
+                    key: value for key, value in freshness.items() if key != "age_seconds"
+                }
                 group = runtime["service"].settings_freshness(self._device)
                 attributes.update({"settings_" + key: group[key] for key in
-                                   ("available", "current_session", "age_seconds", "ttl_seconds")})
+                                   ("available", "current_session", "ttl_seconds")})
                 holder=runtime["service"].connections.get(self._device["collector_sha256"])
                 if holder and "reader" in holder:
                     choices=getattr(holder["reader"],"setting_choices",{}).get(str(self._field.address))

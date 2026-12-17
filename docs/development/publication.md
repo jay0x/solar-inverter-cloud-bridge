@@ -5,10 +5,10 @@
 - Product: **Solar Inverter Cloud Bridge**.
 - Maintainer: **jay0x**; repository: [jay0x/solar-inverter-cloud-bridge](https://github.com/jay0x/solar-inverter-cloud-bridge).
 - Integration domain and component directory: `solar_inverter_bridge`.
-- Release: **1.3.2**, panel **0.31.1**, ledger schema **5**, incident schema **1**.
+- Release: **1.3.3**, panel **0.31.1**, ledger schema **5**, incident schema **1**.
 - Tested minimum Home Assistant version: **2026.10.4**; tested HACS version: **2.0.5**.
 
-The public repository is included in the default HACS catalog. Version 1.3.2 is
+The public repository is included in the default HACS catalog. Version 1.3.3 is
 a normal release, not a pre-release. Current
 checks and installation evidence are in [verification](../verification/README.md).
 Home Assistant Marketplace uses the same `hacs/default` catalog and `hacs.json`;

@@ -6,6 +6,13 @@ separate card, frontend plugin or framework build. Product strings are en-US.
 
 ## Navigation and editing
 
+Starting in 1.3.3, native number, select and time controls omit
+`settings_age_seconds` and `observation_freshness.age_seconds` so elapsed time
+alone does not produce Recorder history. Use the Bridge status response
+(`settings_age_seconds` and `parameter_freshness[key].age_seconds`) for live
+ages. Entity `last_updated` is not a measurement timestamp. Availability,
+session, TTL, source and blocking transitions still use the original clocks.
+
 - Device tabs are **Overview → Sensors → Configuration → Connection → Activity**.
   The `/settings` route opens Configuration.
 - The list opens device Overview; Configuration shortcuts open the settings view.

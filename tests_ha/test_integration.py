@@ -35,6 +35,46 @@ async def settings_controls(hass, entry, observed_settings_session):
     return identifier, holder, entities
 
 
+async def test_native_controls_do_not_emit_age_only_state_changes(hass, entry, settings_controls, monkeypatch):
+    from homeassistant.helpers import entity_registry as er
+    from custom_components.solar_inverter_bridge.core import session
+
+    identifier, _, entities = settings_controls
+    service = entry.runtime_data["service"]
+    now = 1000
+    monkeypatch.setattr(session, "monotonic", lambda: now)
+    service._settings_observed[identifier] = now
+    service.settings[identifier]["secondary_output_start"] = "08:00:00"
+    ids = {entities["primary_output_priority"], entities["maximum_charging_current"],
+           er.async_get(hass).async_get_entity_id("time", DOMAIN, f"{identifier}_setting_secondary_output_start")}
+
+    async def publish():
+        service._notify()
+        await hass.async_block_till_done()
+
+    await publish()
+    assert {hass.states.get(e).state for e in ids} == {"sub", "12.5", "08:00:00"}
+    changes = []
+    unsubscribe = hass.bus.async_listen("state_changed", lambda event: changes.append(event.data["entity_id"]))
+    try:
+        now += 12
+        await publish()
+        device = next(d for d in (await service.status())["devices"] if d["device_id"] == identifier)
+        assert device["settings_age_seconds"] == 12
+        assert device["parameter_freshness"]["primary_output_priority"]["age_seconds"] == 12
+        service._settings_observed[identifier] = now
+        await publish()
+        assert not ids.intersection(changes)
+        service.settings[identifier]["primary_output_priority"] = "sbu"
+        await publish()
+        assert [e for e in changes if e in ids] == [entities["primary_output_priority"]]
+        now += 91
+        await publish()
+        assert all(hass.states.get(e).state == "unavailable" for e in ids)
+    finally:
+        unsubscribe()
+
+
 async def test_settings_status_and_native_agree_across_disconnect_reconnect_and_pause(
         hass, entry, settings_controls, hass_admin_user, monkeypatch):
     from homeassistant.helpers.entity_component import DATA_INSTANCES
@@ -139,7 +179,9 @@ async def test_settings_expiry_publishes_native_unavailability_after_telemetry_i
     device = next(d for d in (await service.status())["devices"] if d["device_id"] == identifier)
     assert not device["settings_available"] and device["stale"]
     assert attributes["blocked_reason"] == device["settings_blocked_reason"]
-    assert attributes["observation_freshness"] == device["parameter_freshness"]["primary_output_priority"]
+    expected = device["parameter_freshness"]["primary_output_priority"].copy()
+    assert expected.pop("age_seconds") == 90
+    assert attributes["observation_freshness"] == expected
     clock.return_value = 1100
     service._expire_observations()
     notify.assert_called_once()
@@ -162,7 +204,10 @@ async def test_fresh_single_field_native_readback_does_not_refresh_group_or_othe
     device = next(d for d in (await service.status())["devices"] if d["device_id"] == identifier)
     state = hass.states.get(entities[field.key])
     assert state.state == "sbu"
-    assert state.attributes["observation_freshness"] == device["parameter_freshness"][field.key]
+    expected = device["parameter_freshness"][field.key].copy()
+    assert expected.pop("age_seconds") == 0
+    assert state.attributes["observation_freshness"] == expected
+    assert "settings_age_seconds" not in state.attributes
     assert not state.attributes["settings_available"] and not device["settings_available"]
     assert hass.states.get(entities["maximum_charging_current"]).state == "unavailable"
     assert service._settings_observed[identifier] == 1000

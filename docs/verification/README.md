@@ -4,6 +4,20 @@ Software checks, installation acceptance and physical-device evidence are separa
 The commands below do not establish support for every inverter or firmware.
 See the [testing guide](../development/testing.md) for reproducible checks.
 
+## Version 1.3.3
+
+- Fingerprint: `3c844ef691e55d4fdf986afb89b663671ef6ae0ded4dca3928640b3b048514c5`.
+  Panel 0.31.1; operation schema 5.
+- The HA regression reproduced age-only `state_changed` events on 1.3.2
+  for number, select and time controls. It checks advancing and resetting
+  observation age, a real value change, TTL expiry and live status ages.
+  All 48 HA tests and 12 adapter and freshness tests passed locally.
+- In a 24-hour reference observation, 48 controls produced 1,437 history
+  transitions, including three value changes. An earlier 24-hour SQL count
+  for those controls was 1,120,941 rows. The comparison is installation-specific
+  and does not measure database file size. Output power history still contained
+  samples in all 288 five-minute intervals.
+
 ## Version 1.3.2
 
 - Fingerprint: `1f18b96fbcf6c86f0fbb8ed3a206e63d87d6b48b405c8886b17dc0f44d72dfb1`.

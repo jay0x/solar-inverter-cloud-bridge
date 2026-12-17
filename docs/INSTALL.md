@@ -1,6 +1,10 @@
 # Install and operate Solar Inverter Cloud Bridge
 
-This guide describes **1.3.2**, with panel **0.31.1**. Check the installed version
+This guide covers release **1.3.3** with
+panel **0.31.1**. Starting in 1.3.3, templates using `settings_age_seconds` or
+`observation_freshness.age_seconds` on number, select or time entities need to
+migrate. Use `settings_available` or `observation_freshness.available` for
+freshness decisions. For elapsed seconds, use the Bridge status API. Check the installed version
 and tagged release notes before using newly documented features. The integration runs
 inside Home Assistant Core. It does not require a Supervisor app, MQTT, or a separate
 frontend plugin. The current target is Home Assistant Core 2026.10.4.
@@ -231,7 +235,7 @@ for maintenance or when another controller is responsible for polling.
 Solar Inverter Cloud Bridge is included in the default HACS catalog.
 
 1. Open HACS and search for **Solar Inverter Cloud Bridge**.
-2. Select the normal release **v1.3.2** (beta versions are not required), download
+2. Select the normal release **v1.3.3** (beta versions are not required), download
    **Solar Inverter Cloud Bridge**, and restart Home Assistant.
 3. Add the integration and configure the collector as described above.
 
